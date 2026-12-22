@@ -1,0 +1,215 @@
+{{ header }}
+<div id="extension-bitcoinsv-pay" class="container">
+  <ul class="breadcrumb">
+    {% for breadcrumb in breadcrumbs %}
+      <li class="breadcrumb-item"><a href="{{ breadcrumb.href }}">{{ breadcrumb.text }}</a></li>
+    {% endfor %}
+  </ul>
+  <div class="row">{{ column_left }}
+    <div id="content" class="col">{{ content_top }}
+      <h1>{{ heading_pay }}</h1>
+      <div id="bsv-pay" class="card" style="max-width:34rem">
+        <div class="card-body">
+          <div class="small text-muted mb-2" id="bsv-pay-order">{{ labels.order_label|e }}{{ order_id }}</div>
+          <div id="bsv-pay-banner" class="alert alert-warning small"{% if not view.dropped %} hidden style="display:none"{% endif %}>{{ labels.dropped_banner|e }}</div>
+          <div id="bsv-pay-details"{% if not show_details %} hidden style="display:none"{% endif %}>
+            <div class="mb-2"><span class="text-muted">{{ labels.amount_label|e }}</span> <span id="bsv-pay-fiat">{{ view.fiat_total|e }} {{ view.currency|e }}</span></div>
+            <div id="bsv-pay-amount-row" class="input-group mb-2"{% if not show_amount %} hidden style="display:none"{% endif %}>
+              <input id="bsv-pay-amount" class="form-control font-monospace" readonly value="{{ view.due_bsv|e }}"/>
+              <span class="input-group-text">BSV</span>
+              <button class="btn btn-outline-secondary" type="button" data-bsv-copy="bsv-pay-amount">{{ labels.copy|e }}</button>
+            </div>
+            <div class="small text-muted">{{ labels.address_label|e }}</div>
+            <div class="input-group mb-2">
+              <input id="bsv-pay-address" class="form-control font-monospace" readonly value="{{ view.address|e }}"/>
+              <button class="btn btn-outline-secondary" type="button" data-bsv-copy="bsv-pay-address">{{ labels.copy|e }}</button>
+            </div>
+            <div class="text-muted small mb-2" id="bsv-pay-rate">{{ rate_line|e }}</div>
+            <div id="bsv-pay-qr-switch" class="btn-group btn-group-sm mb-2" role="group"{% if not show_switch %} hidden style="display:none"{% endif %}>
+              <button type="button" class="btn btn-outline-secondary" data-bsv-qr="address" aria-pressed="false" aria-label="{{ labels.qr_address_title|e }}">{{ labels.qr_address|e }}</button>
+              <button type="button" class="btn btn-outline-secondary active" data-bsv-qr="amount" aria-pressed="true" aria-label="{{ labels.qr_amount_title|e }}">{{ labels.qr_amount|e }}</button>
+            </div>
+            <div><div id="bsv-pay-qr" style="background:#fff;display:inline-block;padding:8px;line-height:0"{% if not qr_svg %} hidden{% endif %}>{{ qr_svg }}</div></div>
+            <a id="bsv-pay-wallet" class="btn btn-primary mt-2" href="{{ view.uri|e }}"{% if not view.uri %} hidden style="display:none"{% endif %}>{{ labels.open_wallet|e }}</a>
+            <div class="small text-muted mt-2" id="bsv-pay-note">{{ labels.note_confirm|e }}</div>
+            <div id="bsv-pay-countdown" class="small text-muted mt-2">{{ countdown|e }}</div>
+          </div>
+          <div id="bsv-pay-status" class="alert {{ status_class }} mt-3 mb-2" role="status" aria-live="polite">{{ status_text|e }}</div>
+          <div id="bsv-pay-detail" class="small text-muted">{{ detail_text|e }}</div>
+          <div id="bsv-pay-txn" class="small text-muted mt-1"{% if not txid_short %} hidden style="display:none"{% else %} style="overflow-wrap:anywhere"{% endif %}>{{ labels.txn_label|e }}: <span id="bsv-pay-txid" class="font-monospace">{{ txid_short|e }}</span></div>
+          <div id="bsv-pay-conn" class="small text-muted mt-1" hidden style="display:none"></div>
+          <div class="mt-2">
+            <a id="bsv-pay-continue" class="btn btn-success btn-sm" href="{{ next|e }}"{% if not show_continue %} hidden style="display:none"{% endif %}>{{ labels.continue|e }}</a>
+          </div>
+          <div class="small mt-3"><a id="bsv-pay-contact" href="{{ contact|e }}">{{ labels.contact|e }}</a></div>
+          <noscript><p class="small">{{ labels.noscript|e }}</p></noscript>
+        </div>
+      </div>
+      {{ content_bottom }}</div>
+    {{ column_right }}</div>
+</div>
+<script type="application/json" id="bsv-pay-data">{{ payload }}</script>
+<script type="text/javascript">
+(function () {
+  var root = document.getElementById('bsv-pay');
+  var dataEl = document.getElementById('bsv-pay-data');
+  if (!root || !dataEl) { return; }
+  var data = JSON.parse(dataEl.textContent);
+  var L = data.labels || {};
+  var view = data, replyAt = Date.now(), startedAt = Date.now();
+  var failures = 0, timer = null, stopped = false, qrKey = data.qr ? data.qr.b : '', paidTimer = null, finalSince = 0;
+  var qrMode = 'amount', zeroFor = null;
+  function el(id) { return document.getElementById(id); }
+  function show(node, on) { if (node) { node.hidden = !on; node.style.display = on ? '' : 'none'; } }
+  function fill(text, v) {
+    var rec = Math.round(parseFloat(v.received_bsv || '0') * 1e8);
+    var due = v.due_bsv !== null && v.due_bsv !== undefined ? Math.round(parseFloat(v.due_bsv) * 1e8) : null;
+    var total = due === null ? '' : ((rec + due) / 1e8).toFixed(8);
+    var id = String(v.txid || '');
+    var txid = id === '' ? 'unavailable' : (id.length > 20 ? id.slice(0, 10) + '\u2026' + id.slice(-6) : id);
+    return String(text || '').split(':received').join(v.received_bsv || '').split(':total').join(total).split(':due').join(v.due_bsv || '').split(':txid').join(txid);
+  }
+  var classes = { waiting: 'alert-secondary', seen: 'alert-secondary', not_ready: 'alert-secondary', expired: 'alert-warning', partial: 'alert-warning', paid: 'alert-success', closed: 'alert-info' };
+  function paint(qr) {
+    var box = el('bsv-pay-qr');
+    if (!box) { return; }
+    if (!qr) { show(box, false); box.textContent = ''; qrKey = ''; return; }
+    if (qr.b === qrKey) { show(box, true); return; }
+    var bin = atob(qr.b), n = qr.n, d = '';
+    for (var y = 0; y < n; y++) {
+      for (var x = 0; x < n; x++) {
+        var i = y * n + x;
+        if ((bin.charCodeAt(i >> 3) >> (7 - (i & 7))) & 1) { d += 'M' + (x + 4) + ',' + (y + 4) + 'h1v1h-1z'; }
+      }
+    }
+    var ns = 'http://www.w3.org/2000/svg', s = n + 8;
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + s + ' ' + s);
+    svg.setAttribute('width', '220'); svg.setAttribute('height', '220');
+    svg.setAttribute('shape-rendering', 'crispEdges');
+    var bg = document.createElementNS(ns, 'rect');
+    bg.setAttribute('width', '100%'); bg.setAttribute('height', '100%'); bg.setAttribute('fill', '#fff');
+    var path = document.createElementNS(ns, 'path');
+    path.setAttribute('fill', '#000'); path.setAttribute('d', d);
+    svg.appendChild(bg); svg.appendChild(path);
+    box.textContent = ''; box.appendChild(svg); qrKey = qr.b; show(box, true);
+  }
+  function showQr(v) {
+    var sw = el('bsv-pay-qr-switch');
+    show(sw, !!v.qr && !!v.qr_address);
+    if (sw) {
+      var buttons = sw.querySelectorAll('[data-bsv-qr]');
+      for (var k = 0; k < buttons.length; k++) {
+        var on = buttons[k].getAttribute('data-bsv-qr') === qrMode;
+        buttons[k].classList.toggle('active', on); buttons[k].setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    }
+    paint(qrMode === 'address' ? (v.qr_address || null) : (v.qr || null));
+  }
+  function setNote(text) { var node = el('bsv-pay-detail'); if (node) { node.textContent = text; } }
+  function setConn(text) { var node = el('bsv-pay-conn'); if (node) { node.textContent = text; show(node, text !== ''); } }
+  function render(v, action) {
+    view = v; replyAt = Date.now();
+    var st = el('bsv-pay-status');
+    st.className = 'alert ' + (classes[v.state] || 'alert-secondary') + ' mt-3 mb-2';
+    var msg = v.msg;
+    if (/^finalizing/.test(msg)) {
+      if (!finalSince) { finalSince = Date.now(); }
+      if (Date.now() - finalSince >= 180000) { msg = 'finalizing_late'; }
+    } else { finalSince = 0; }
+    st.textContent = fill(L[msg], v);
+    setNote(fill(L[msg + '_detail'], v));
+    setConn('');
+    show(el('bsv-pay-banner'), !!v.dropped);
+    var txn = el('bsv-pay-txn');
+    if (txn) {
+      var id = String(v.txid || '');
+      el('bsv-pay-txid').textContent = id.length > 20 ? id.slice(0, 10) + '\u2026' + id.slice(-6) : id;
+      show(txn, id !== '');
+      txn.style.overflowWrap = 'anywhere';
+    }
+    var showDetails = !!v.address && (v.state === 'waiting' || v.state === 'partial');
+    show(el('bsv-pay-details'), showDetails);
+    show(el('bsv-pay-amount-row'), v.due_bsv !== null && v.due_bsv !== undefined);
+    if (v.due_bsv) { el('bsv-pay-amount').value = v.due_bsv; }
+    if (v.address) { el('bsv-pay-address').value = v.address; }
+    el('bsv-pay-fiat').textContent = (v.fiat_total || '') + ' ' + (v.currency || '');
+    var wl = el('bsv-pay-wallet');
+    if (v.uri) { wl.setAttribute('href', v.uri); }
+    show(wl, !!v.uri);
+    showQr(v);
+    show(el('bsv-pay-continue'), (v.state === 'paid' || v.state === 'closed') && !!data.next);
+    if (v.state === 'paid' && data.next && !paidTimer) {
+      paidTimer = setTimeout(function () { window.location.assign(data.next); }, 3000);
+    }
+    tick();
+    if (v.can_requote && action !== 'requote') { poll('requote'); }
+  }
+  function tick() {
+    var counting = !!view.deadline && (view.state === 'waiting' || view.state === 'partial');
+    var left = counting ? Math.max(0, Math.round(view.deadline - (view.now + (Date.now() - replyAt) / 1000))) : 0;
+    var m = Math.floor(left / 60), s = left % 60;
+    var t = counting ? (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s : '';
+    var rate = el('bsv-pay-rate');
+    if (rate) {
+      rate.textContent = view.rate ? String((view.refreshes && counting ? L.rate_line_refresh : L.rate_line) || '').split(':rate').join(view.rate).split(':currency').join(view.rate_currency || view.currency || '').split(':time').join(t) : '';
+    }
+    var cd = el('bsv-pay-countdown');
+    if (cd) { cd.textContent = counting && !view.refreshes ? String(L.time_left || '').split(':time').join(t) : ''; }
+    if (counting && view.refreshes && left === 0 && zeroFor !== view.deadline) { zeroFor = view.deadline; poll(''); }
+  }
+  function stop(label) { stopped = true; clearTimeout(timer); setNote(label); }
+  function schedule(sec) {
+    clearTimeout(timer);
+    if (!sec || sec <= 0) { return; }
+    if (Date.now() - startedAt > 86400000) { stop(L.stopped); return; }
+    timer = setTimeout(function () { poll(''); }, (sec + Math.random() * 2) * 1000);
+  }
+  function failure() {
+    failures++;
+    if (failures >= 3) { setConn(L.offline); }
+    schedule(30);
+  }
+  var waitingForTab = false;
+  function poll(action) {
+    if (!data.poll) { return; }
+    if (stopped && !action) { return; }
+    clearTimeout(timer);
+    if (document.hidden && !action) { waitingForTab = true; return; }
+    waitingForTab = false;
+    var body = { order_id: data.poll_body.order_id, key: data.poll_body.key, action: action || '' };
+    fetch(data.poll, { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { if (!r.ok) { throw new Error('http'); } return r.json(); })
+      .then(function (j) {
+        var res = j && j.result;
+        if (res && res.stale) { stop(L.stale); setConn(''); }
+        else if (res && res.v) { failures = 0; stopped = false; render(res, action || ''); schedule(res.retry_in); }
+        else { throw new Error('reply'); }
+      })
+      .catch(function () { failure(); });
+  }
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && waitingForTab) { poll(''); } });
+  var copies = document.querySelectorAll('[data-bsv-copy]');
+  for (var c = 0; c < copies.length; c++) {
+    (function (btn) {
+      btn.addEventListener('click', function () {
+        var input = el(btn.getAttribute('data-bsv-copy'));
+        if (!input) { return; }
+        var done = function () { var old = btn.textContent; btn.textContent = L.copied; setTimeout(function () { btn.textContent = old; }, 1500); };
+        if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(input.value).then(done, function () {}); }
+        else { input.select(); try { document.execCommand('copy'); done(); } catch (e) {} }
+      });
+    })(copies[c]);
+  }
+  var qrButtons = document.querySelectorAll('[data-bsv-qr]');
+  for (var q = 0; q < qrButtons.length; q++) {
+    (function (btn) {
+      btn.addEventListener('click', function () { qrMode = btn.getAttribute('data-bsv-qr'); showQr(view); });
+    })(qrButtons[q]);
+  }
+  render(data, '');
+  setInterval(tick, 1000);
+  schedule(data.retry_in);
+})();
+</script>
+{{ footer }}

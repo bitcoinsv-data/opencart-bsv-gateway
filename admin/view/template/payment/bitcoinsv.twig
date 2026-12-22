@@ -1,0 +1,200 @@
+{{ header }}{{ column_left }}
+<div id="content">
+  <div class="page-header">
+    <div class="container-fluid">
+      <div class="float-end">
+        <button type="submit" form="form-payment" data-bs-toggle="tooltip" title="{{ button_save }}" class="btn btn-primary"><i class="fa-solid fa-save"></i></button>
+        <a href="{{ back }}" data-bs-toggle="tooltip" title="{{ button_back }}" class="btn btn-light"><i class="fa-solid fa-reply"></i></a></div>
+      <h1>{{ heading_title }}</h1>
+      <ol class="breadcrumb">
+        {% for breadcrumb in breadcrumbs %}
+          <li class="breadcrumb-item"><a href="{{ breadcrumb.href }}">{{ breadcrumb.text }}</a></li>
+        {% endfor %}
+      </ol>
+    </div>
+  </div>
+  <div class="container-fluid">
+    {% if gmp_missing %}
+      <div class="alert alert-danger"><i class="fa-solid fa-circle-exclamation"></i> {{ text_gmp_missing }}</div>
+    {% endif %}
+    <div class="alert alert-info"><i class="fa-solid fa-circle-info"></i> {{ text_description }}</div>
+    <div class="card">
+      <div class="card-header"><i class="fa-solid fa-pencil"></i> {{ text_edit }}</div>
+      <div class="card-body">
+        <form id="form-payment" action="{{ save }}" method="post" data-oc-toggle="ajax">
+          <ul class="nav nav-tabs">
+            <li class="nav-item"><a href="#tab-general" data-bs-toggle="tab" class="nav-link active">{{ tab_general }}</a></li>
+            <li class="nav-item"><a href="#tab-order-status" data-bs-toggle="tab" class="nav-link">{{ tab_order_status }}</a></li>
+          </ul>
+          <div class="tab-content">
+            <div id="tab-general" class="tab-pane active">
+              <div class="row mb-3">
+                <label for="input-status" class="col-sm-2 col-form-label">{{ entry_status }}</label>
+                <div class="col-sm-10">
+                  <div class="form-check form-switch form-switch-lg">
+                    <input type="hidden" name="payment_bitcoinsv_status" value="0"/>
+                    <input type="checkbox" name="payment_bitcoinsv_status" value="1" id="input-status" class="form-check-input"{% if payment_bitcoinsv_status %} checked{% endif %}/>
+                  </div>
+                </div>
+              </div>
+              <div class="row mb-3 required">
+                <label for="input-xpub" class="col-sm-2 col-form-label">{{ entry_xpub }}</label>
+                <div class="col-sm-10">
+                  <input type="password" name="payment_bitcoinsv_xpub" value="" placeholder="{% if xpub_saved %}{{ placeholder_key_saved }}{% else %}xpub...{% endif %}" id="input-xpub" class="form-control" autocomplete="off" spellcheck="false"/>
+                  <div class="form-text">{{ help_key }}</div>
+                  <div id="error-xpub" class="invalid-feedback"></div>
+                </div>
+              </div>
+              <div class="row mb-3">
+                <label for="input-test-mode" class="col-sm-2 col-form-label">{{ entry_test_mode }}</label>
+                <div class="col-sm-10">
+                  <div class="form-check form-switch form-switch-lg">
+                    <input type="hidden" name="payment_bitcoinsv_test_mode" value="0"/>
+                    <input type="checkbox" name="payment_bitcoinsv_test_mode" value="1" id="input-test-mode" class="form-check-input"{% if payment_bitcoinsv_test_mode %} checked{% endif %}/>
+                  </div>
+                </div>
+              </div>
+              <div class="row mb-3">
+                <label for="input-tpub" class="col-sm-2 col-form-label">{{ entry_tpub }}</label>
+                <div class="col-sm-10">
+                  <input type="password" name="payment_bitcoinsv_tpub" value="" placeholder="{% if tpub_saved %}{{ placeholder_key_saved }}{% else %}tpub...{% endif %}" id="input-tpub" class="form-control" autocomplete="off" spellcheck="false"/>
+                  <div class="form-text">{{ help_key }}</div>
+                  <div id="error-tpub" class="invalid-feedback"></div>
+                </div>
+              </div>
+              <div class="row mb-3">
+                <label for="input-policy-speed" class="col-sm-2 col-form-label">{{ entry_policy_speed }}</label>
+                <div class="col-sm-10">
+                  <select name="payment_bitcoinsv_policy_speed" id="input-policy-speed" class="form-select">
+                    {% for speed in speeds %}
+                      <option value="{{ speed.value }}"{% if speed.value == payment_bitcoinsv_policy_speed %} selected{% endif %}>{{ speed.text }}</option>
+                    {% endfor %}
+                  </select>
+                  <div class="form-text">{{ help_policy_speed }}</div>
+                  <div id="error-policy-speed" class="invalid-feedback"></div>
+                </div>
+              </div>
+              <div class="row mb-3">
+                <label for="input-tolerance" class="col-sm-2 col-form-label">{{ entry_tolerance }}</label>
+                <div class="col-sm-10">
+                  <input type="text" name="payment_bitcoinsv_tolerance" value="{{ payment_bitcoinsv_tolerance|e }}" placeholder="0" id="input-tolerance" class="form-control"/>
+                  <div class="form-text">{{ help_tolerance }}</div>
+                  <div id="error-tolerance" class="invalid-feedback"></div>
+                </div>
+              </div>
+              <div class="row mb-3">
+                <label for="input-total" class="col-sm-2 col-form-label"><span data-bs-toggle="tooltip" title="{{ help_total }}">{{ entry_total }}</span></label>
+                <div class="col-sm-10">
+                  <input type="text" name="payment_bitcoinsv_total" value="{{ payment_bitcoinsv_total|e }}" placeholder="{{ entry_total }}" id="input-total" class="form-control"/>
+                  <div class="form-text">{{ help_total }}</div>
+                </div>
+              </div>
+              <div class="row mb-3">
+                <label for="input-geo-zone" class="col-sm-2 col-form-label">{{ entry_geo_zone }}</label>
+                <div class="col-sm-10">
+                  <select name="payment_bitcoinsv_geo_zone_id" id="input-geo-zone" class="form-select">
+                    <option value="0">{{ text_all_zones }}</option>
+                    {% for geo_zone in geo_zones %}
+                      <option value="{{ geo_zone.geo_zone_id }}"{% if geo_zone.geo_zone_id == payment_bitcoinsv_geo_zone_id %} selected{% endif %}>{{ geo_zone.name }}</option>
+                    {% endfor %}
+                  </select>
+                </div>
+              </div>
+              <div class="row mb-3">
+                <label for="input-sort-order" class="col-sm-2 col-form-label">{{ entry_sort_order }}</label>
+                <div class="col-sm-10">
+                  <input type="text" name="payment_bitcoinsv_sort_order" value="{{ payment_bitcoinsv_sort_order|e }}" placeholder="{{ entry_sort_order }}" id="input-sort-order" class="form-control"/>
+                </div>
+              </div>
+              <fieldset id="bsv-setup">
+                <legend>{{ text_setup_check }}</legend>
+                <div class="row mb-3">
+                  <label for="bsv-setup-address" class="col-sm-2 col-form-label">{{ entry_sample_address }}</label>
+                  <div class="col-sm-10">
+                    <input id="bsv-setup-address" type="text" class="form-control" placeholder="{{ placeholder_sample_address }}" autocomplete="off" spellcheck="false"/>
+                  </div>
+                </div>
+                <div class="row mb-3">
+                  <div class="col-sm-10 offset-sm-2">
+                    <button id="bsv-setup-test" type="button" class="btn btn-primary btn-sm">{{ button_test }}</button>
+                    <div id="bsv-setup-result" class="mt-2" style="display:none"></div>
+                  </div>
+                </div>
+              </fieldset>
+              <p class="mb-0"><a href="https://www.coingecko.com" target="_blank" rel="noopener noreferrer">{{ text_powered }}</a></p>
+            </div>
+            <div id="tab-order-status" class="tab-pane">
+              {% for status in statuses %}
+                <div class="row mb-3">
+                  <label for="input-{{ status.id }}-status" class="col-sm-2 col-form-label">{{ status.label }}</label>
+                  <div class="col-sm-10">
+                    <select name="payment_bitcoinsv_{{ status.key }}_status_id" id="input-{{ status.id }}-status" class="form-select">
+                      {% for order_status in order_statuses %}
+                        <option value="{{ order_status.order_status_id }}"{% if order_status.order_status_id == status.value %} selected{% endif %}>{{ order_status.name }}</option>
+                      {% endfor %}
+                    </select>
+                  </div>
+                </div>
+              {% endfor %}
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+<script type="text/javascript"><!--
+(function () {
+  var out = document.getElementById('bsv-setup-result');
+  var btn = document.getElementById('bsv-setup-test');
+  var form = document.getElementById('form-payment');
+  if (!out || !btn || !form) { return; }
+  var edited = false;
+  var GREEN = '#2fb344', RED = '#d63939', ORANGE = '#b26205';
+  form.addEventListener('input', function (e) { if (e.target && e.target.id !== 'bsv-setup-address') { edited = true; } });
+  form.addEventListener('change', function (e) { if (e.target && e.target.id !== 'bsv-setup-address') { edited = true; } });
+  $(document).ajaxSuccess(function (event, xhr, settings) {
+    if (settings.url === form.getAttribute('action') && xhr.responseJSON && xhr.responseJSON.success) {
+      edited = false;
+      var keys = { xpub: xhr.responseJSON.xpub_saved, tpub: xhr.responseJSON.tpub_saved };
+      for (var k in keys) {
+        var input = document.getElementById('input-' + k);
+        if (input) { input.value = ''; if (keys[k]) { input.setAttribute('placeholder', {{ placeholder_key_saved|json_encode }}); } }
+      }
+    }
+  });
+  function line(text, color) { var d = document.createElement('div'); d.textContent = text; if (color) { d.style.color = color; } out.appendChild(d); return d; }
+  function span(row, text, color) { var s = document.createElement('span'); s.textContent = text; if (color) { s.style.color = color; } s.style.marginRight = '10px'; row.appendChild(s); }
+  function show(r) {
+    out.style.display = 'block'; out.textContent = '';
+    (r.error || []).forEach(function (e) { line(e, RED); });
+    (r.checks || []).forEach(function (c) {
+      var color = c.warn ? ORANGE : (c.ok === true ? GREEN : (c.ok === false ? RED : null));
+      var row;
+      if (c.marks && c.marks.length) {
+        row = line(c.name + ': ');
+        c.marks.forEach(function (k) { span(row, k.label + ' ' + (k.ok ? '\u2714' : '\u2716'), k.ok ? GREEN : RED); });
+      } else if (c.message === '') {
+        line(c.name + ' ' + (c.ok ? '\u2714' : '\u2716'), color);
+      } else {
+        line((c.ok === true ? '\u2714 ' : (c.ok === false ? '\u2716 ' : '')) + c.name + ': ' + c.message, color);
+      }
+      (c.details || []).forEach(function (d) { line(d, RED); });
+    });
+  }
+  btn.addEventListener('click', function () {
+    if (edited) { out.style.display = 'block'; out.textContent = {{ text_save_first|json_encode }}; return; }
+    btn.disabled = true; out.style.display = 'block'; out.textContent = {{ text_testing|json_encode }};
+    $.ajax({
+      url: {{ test|json_encode }},
+      type: 'post',
+      dataType: 'json',
+      data: { address: document.getElementById('bsv-setup-address').value },
+      success: show,
+      error: function () { out.textContent = {{ error_test|json_encode }}; },
+      complete: function () { btn.disabled = false; }
+    });
+  });
+})();
+//--></script>
+{{ footer }}
