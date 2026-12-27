@@ -50,6 +50,11 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 			$json['redirect'] = $this->url->link('checkout/failure', 'language=' . $this->config->get('config_language'), true);
 
 			unset($this->session->data['order_id']);
+		} elseif ($this->isOpenedElsewhere($order_info)) {
+			// OpenCart does not change an order that has a status: the checkout makes a new order for this method.
+			$json['redirect'] = $this->url->link('checkout/checkout', 'language=' . $this->config->get('config_language'), true);
+
+			unset($this->session->data['order_id']);
 		} else {
 			$error = $this->getCheckoutError($order_info);
 
@@ -72,6 +77,11 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 
 				if ($error) {
 					$json['error'] = $error;
+				} elseif ((int)$order_info['order_status_id'] && $this->model_extension_bitcoinsv_payment_bitcoinsv->buildEngine()->needsNewOrder($order_id)) {
+					// The payment of this order was dropped and its invoice has expired: the checkout makes a new order.
+					$json['redirect'] = $this->url->link('checkout/checkout', 'language=' . $this->config->get('config_language'), true);
+
+					unset($this->session->data['order_id']);
 				} else {
 					$token = $this->model_extension_bitcoinsv_payment_bitcoinsv->addToken($order_id);
 					$link = $this->payLink($order_id, $token);
@@ -151,9 +161,9 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 		];
 
 		$labels = $this->labels((int)($view['confirmations'] ?? 1));
-		$next = $this->url->link('checkout/success', 'language=' . $this->config->get('config_language'), true);
 		$poll = $this->url->link('extension/bitcoinsv/payment/bitcoinsv.status', 'language=' . $this->config->get('config_language'), true);
 
+		$view['next'] = $this->nextLink($view);
 		$state = (string)$view['state'];
 		$msg = (string)$view['msg'];
 		$counting = $view['deadline'] !== null && in_array($state, ['waiting', 'partial'], true);
@@ -164,7 +174,6 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 		];
 
 		$payload = $view;
-		$payload['next'] = $next;
 		$payload['labels'] = $labels;
 		$payload['poll'] = $view['address'] !== null || in_array($state, ['not_ready', 'expired', 'seen'], true) ? $poll : '';
 		$payload['poll_body'] = ['order_id' => $order_id, 'key' => $token];
@@ -178,12 +187,10 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 		$data['show_details'] = $view['address'] !== null && in_array($state, ['waiting', 'partial'], true);
 		$data['show_amount'] = $view['due_bsv'] !== null;
 		$data['show_switch'] = $view['uri'] !== null && $view['qr_address'] !== null;
-		$data['show_continue'] = in_array($state, ['paid', 'closed'], true);
 		$data['qr_svg'] = $view['uri'] !== null ? \BsvData\Gateway\Qr::svg((string)$view['uri']) : '';
 		$data['rate_line'] = $view['rate'] !== null ? strtr($labels['rate_line'], [':rate' => (string)$view['rate'], ':currency' => (string)($view['rate_currency'] ?: $view['currency'])]) : '';
 		$data['countdown'] = $counting && empty($view['refreshes']) ? strtr($labels['time_left'], [':time' => $clock]) : '';
 		$data['txid_short'] = $this->shortTxid((string)($view['txid'] ?? ''));
-		$data['next'] = $next;
 		$data['contact'] = $this->url->link('information/contact', 'language=' . $this->config->get('config_language'), true);
 		$data['payload'] = json_encode($payload, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
 
@@ -224,6 +231,10 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 
 		try {
 			$result = $this->model_extension_bitcoinsv_payment_bitcoinsv->buildEngine()->pollView($order_id, $action);
+
+			if (isset($result['state'])) {
+				$result['next'] = $this->nextLink($result);
+			}
 		} catch (\Throwable $e) {
 			$this->log->write('Bitcoin SV (BSV) status of order #' . $order_id . ': ' . $e->getMessage());
 
@@ -248,7 +259,9 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 
 		$platform = $this->model_extension_bitcoinsv_payment_bitcoinsv->platform();
 
-		if (!$this->config->get('payment_bitcoinsv_status') || !$this->model_extension_bitcoinsv_payment_bitcoinsv->engine()) {
+		$engine = $this->model_extension_bitcoinsv_payment_bitcoinsv->engine();
+
+		if (!$this->config->get('payment_bitcoinsv_status') || !$engine) {
 			return $this->language->get('error_payment_disabled');
 		}
 
@@ -262,11 +275,34 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 
 		$status = (int)($order_info['order_status_id'] ?? 0);
 
-		if ($status && ($platform->isPaidStatus($status) || !in_array($status, $platform->waitingStatuses(), true))) {
+		if ($status && $platform->isPaidStatus($status)) {
+			return $this->language->get('error_order_status');
+		}
+
+		// An order whose payment was dropped after the invoice expired is replaced, whatever its status is.
+		if ($status && !in_array($status, $platform->waitingStatuses(), true) && !$engine->needsNewOrder((int)$order_info['order_id'])) {
 			return $this->language->get('error_order_status');
 		}
 
 		return '';
+	}
+
+	/**
+	 * Whether the customer chose this method after another one gave the order a status, and the order is not paid.
+	 *
+	 * @param array<string, mixed> $order_info
+	 *
+	 * @return bool
+	 */
+	private function isOpenedElsewhere(array $order_info): bool {
+		$platform = $this->model_extension_bitcoinsv_payment_bitcoinsv->platform();
+
+		$status = (int)($order_info['order_status_id'] ?? 0);
+
+		return $this->config->get('payment_bitcoinsv_status')
+			&& $platform::methodCode($this->session->data['payment_method'] ?? null) === self::METHOD_CODE
+			&& $platform::methodCode($order_info['payment_method'] ?? null) !== self::METHOD_CODE
+			&& $status && !$platform->isPaidStatus($status);
 	}
 
 	/**
@@ -277,6 +313,28 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 	 */
 	private function payLink(int $order_id, string $token): string {
 		return $this->url->link('extension/bitcoinsv/payment/bitcoinsv.pay', 'language=' . $this->config->get('config_language') . '&order_id=' . $order_id . '&key=' . $token, true);
+	}
+
+	/**
+	 * Where the button of the payment page leads: a paid order to the success page of the shop, an order that can be
+	 * placed again to the checkout, any other order that is closed to the home page. An empty string: no button.
+	 *
+	 * @param array<string, mixed> $view
+	 *
+	 * @return string
+	 */
+	private function nextLink(array $view): string {
+		if (in_array($view['state'], ['seen', 'paid'], true) || $view['msg'] === 'closed_paid') {
+			$route = 'checkout/success';
+		} elseif ($view['msg'] === 'invoice_expired') {
+			$route = 'checkout/checkout';
+		} elseif ($view['state'] === 'closed') {
+			$route = 'common/home';
+		} else {
+			return '';
+		}
+
+		return $this->url->link($route, 'language=' . $this->config->get('config_language'), true);
 	}
 
 	/**
@@ -291,14 +349,14 @@ class Bitcoinsv extends \Opencart\System\Engine\Controller {
 			'copy', 'copied', 'continue', 'stopped', 'offline', 'stale', 'time_left', 'rate_line', 'rate_line_refresh', 'order_label', 'txn_label',
 			'dropped_banner', 'waiting', 'waiting_detail', 'expired', 'expired_detail', 'invoice_expired', 'invoice_expired_detail', 'seen', 'seen_detail',
 			'finalizing', 'finalizing_detail', 'finalizing_late', 'finalizing_late_detail', 'partial', 'partial_detail', 'closed_short',
-			'closed_short_detail', 'closed_late', 'closed_late_detail', 'paid', 'paid_detail', 'closed_paid', 'closed_paid_detail', 'closed_other',
+			'closed_short_detail', 'closed_late', 'closed_late_detail', 'closed_unconfirmed', 'closed_unconfirmed_detail', 'paid', 'paid_detail', 'closed_paid', 'closed_paid_detail', 'closed_other',
 			'closed_other_detail', 'not_ready_chain', 'not_ready_rate', 'zero_total', 'unavailable', 'address_label', 'note_confirm', 'amount_label',
 			'open_wallet', 'qr_address', 'qr_amount', 'qr_address_title', 'qr_amount_title', 'contact', 'noscript'
 		];
 
 		$confirm_text = sprintf($confirmations === 1 ? $this->language->get('text_confirmation') : $this->language->get('text_confirmations'), $confirmations);
 		$minutes = (string)intdiv(\BsvData\Gateway\Engine::QUOTE_TTL, 60);
-		$store = (string)$this->config->get('config_name');
+		$store = html_entity_decode((string)$this->config->get('config_name'), ENT_QUOTES, 'UTF-8');
 
 		$labels = [];
 

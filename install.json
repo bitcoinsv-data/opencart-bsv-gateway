@@ -1,7 +1,7 @@
 {
   "name": "Bitcoin SV (BSV)",
   "description": "Accept Bitcoin SV (BSV) payments on OpenCart orders, straight into your own wallet.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "BSV Data",
   "link": "https://github.com/bitcoinsv-data/opencart-bsv-gateway",
   "license": "Apache-2.0"

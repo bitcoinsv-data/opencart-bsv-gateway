@@ -248,32 +248,53 @@ class Store
     }
 
     /**
-     * @return bool false when the output was already recorded
+     * Records the outputs of one transaction with one statement: all of them are stored, or none.
+     *
+     * @param list<array> $outputs
+     *
+     * @return list<string> the outputs (txid:vout) that were recorded before and are left as they are
      */
-    public function insertOutput(array $fields): bool
+    public function insertOutputs(array $outputs): array
     {
-        $cols = array_values(array_intersect(self::OUTPUT_INSERT, array_keys($fields)));
+        if ($outputs === []) {
+            return [];
+        }
+        $values = [];
         $params = [];
-        foreach ($cols as $c) {
-            $params[$c] = $fields[$c];
+        foreach ($outputs as $i => $fields) {
+            $names = [];
+            foreach (self::OUTPUT_INSERT as $c) {
+                $names[] = ':' . $c . $i;
+                $params[$c . $i] = $fields[$c];
+            }
+            $values[] = '(' . implode(', ', $names) . ')';
         }
         try {
             $this->host->query(
-                'INSERT INTO ' . $this->t('bitcoinsv_output') . ' (`' . implode('`, `', $cols) . '`) VALUES (:' . implode(', :', $cols) . ')',
+                'INSERT INTO ' . $this->t('bitcoinsv_output') . ' (`' . implode('`, `', self::OUTPUT_INSERT) . '`) VALUES ' . implode(', ', $values),
                 $params
             );
 
-            return true;
+            return [];
         } catch (\Throwable $e) {
-            $existing = $this->one(
-                'SELECT `bsv_invoice_id` FROM ' . $this->t('bitcoinsv_output') . ' WHERE `txid` = :t AND `vout` = :v',
-                ['t' => $fields['txid'], 'v' => $fields['vout']]
-            );
-            if ($existing === null) {
+            $taken = [];
+            $free = [];
+            foreach ($outputs as $fields) {
+                $existing = $this->one(
+                    'SELECT `bsv_invoice_id` FROM ' . $this->t('bitcoinsv_output') . ' WHERE `txid` = :t AND `vout` = :v',
+                    ['t' => $fields['txid'], 'v' => $fields['vout']]
+                );
+                if ($existing === null) {
+                    $free[] = $fields;
+                } else {
+                    $taken[] = $fields['txid'] . ':' . $fields['vout'];
+                }
+            }
+            if ($taken === []) {
                 throw $e;
             }
 
-            return false;
+            return array_merge($taken, $this->insertOutputs($free));
         }
     }
 
@@ -292,21 +313,38 @@ class Store
     }
 
     /**
-     * Paid and closed rows that are still watched for money that arrives late.
+     * Paid and closed rows that are still watched for money that arrives late. The last check of a row is made after
+     * its watch time.
      */
     public function listWatchRows(int $now): array
     {
         return $this->host->query(
-            'SELECT * FROM ' . $this->t('bitcoinsv_invoice') . " WHERE (`state` IN ('paid', 'closed') OR (`state` = 'review' AND `outcome` IS NOT NULL AND `outcome` <> '')) AND `watch_until` IS NOT NULL AND `watch_until` > :now AND `next_check_at` <= :now2 ORDER BY `next_check_at`, `id` LIMIT 100",
+            'SELECT * FROM ' . $this->t('bitcoinsv_invoice') . " WHERE `state` IN ('paid', 'closed', 'review') AND `watch_until` IS NOT NULL AND (`watch_until` > :now OR `last_check_ok_at` < `watch_until`) AND `next_check_at` <= :now2 ORDER BY `next_check_at`, `id` LIMIT 100",
             ['now' => $now, 'now2' => $now]
         );
     }
 
-    public function listStaleOpenRows(int $cutoff): array
+    /**
+     * Rows that version 1.0.0 left behind: it closed orders with a payment without watching them, and it expired orders
+     * without a last check. This version leaves no such rows.
+     */
+    public function listOldRows(int $monitored): array
     {
         return $this->host->query(
-            'SELECT * FROM ' . $this->t('bitcoinsv_invoice') . " WHERE `state` = 'open' AND ((`quote_at` IS NOT NULL AND `quote_at` < :cutoff) OR (`quote_at` IS NULL AND `issued_at` < :cutoff2)) LIMIT 100",
-            ['cutoff' => $cutoff, 'cutoff2' => $cutoff]
+            'SELECT * FROM ' . $this->t('bitcoinsv_invoice') . " WHERE `quote_at` IS NOT NULL AND ((`state` = 'review' AND `watch_until` IS NULL) OR (`state` = 'expired' AND `last_check_ok_at` <= `quote_at` + :monitored)) ORDER BY `id` LIMIT 100",
+            ['monitored' => $monitored]
+        );
+    }
+
+    /**
+     * Open rows whose monitoring is over. After a time without checks (the cron did not run, or no data service
+     * answered) a row stays until one more check has answered: a payment can have arrived in between.
+     */
+    public function listStaleOpenRows(int $cutoff, int $monitored): array
+    {
+        return $this->host->query(
+            'SELECT * FROM ' . $this->t('bitcoinsv_invoice') . " WHERE `state` = 'open' AND ((`quote_at` IS NOT NULL AND `quote_at` < :cutoff AND `last_check_ok_at` > `quote_at` + :monitored) OR (`quote_at` IS NULL AND `issued_at` < :cutoff2)) LIMIT 100",
+            ['cutoff' => $cutoff, 'monitored' => $monitored, 'cutoff2' => $cutoff]
         );
     }
 }

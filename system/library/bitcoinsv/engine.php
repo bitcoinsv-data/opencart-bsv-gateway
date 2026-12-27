@@ -54,6 +54,10 @@ class Engine
     private ?\Closure $sleeper = null;
     /** @var array<string, array> history answers read while an address was chosen, by address */
     private array $scanned = [];
+    /** @var array<int, true> rows with a line about a dropped or returned payment that could not be written */
+    private array $untold = [];
+    /** @var array<int, array<string, ?int>> what the check that runs now found: row id => transaction => block */
+    private array $found = [];
 
     private int $minConfirmations = 1;
     private float $tolerancePct = self::DEFAULT_TOLERANCE_PCT;
@@ -197,16 +201,10 @@ class Engine
         return 'ord:' . $orderId;
     }
 
-    /** The order of a row, as the platform sees it now. */
+    /** The order of a row, as the platform sees it now. Throws when it cannot be read: nothing is decided then. */
     private function order(int $orderId): ?array
     {
-        try {
-            return $this->platform->order($orderId);
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Bitcoin SV (BSV): could not read order #%s: %s', (string) $orderId, $e->getMessage());
-
-            return null;
-        }
+        return $this->platform->order($orderId);
     }
 
     private static function payable(?array $order): bool
@@ -226,9 +224,18 @@ class Engine
         }
     }
 
+    /** One line for the merchant on the order. An order that was deleted has no history: the line goes to the log. */
     private function note(array $row, string $text): bool
     {
-        return $this->event($row, 'note', $text);
+        if ($this->event($row, 'note', $text)) {
+            return true;
+        }
+        if ($this->order((int) $row['order_id']) !== null) {
+            return false;
+        }
+        $this->log('warning', 'Bitcoin SV (BSV) order #%s: %s', (string) $row['order_id'], $text);
+
+        return true;
     }
 
     // ------------------------------------------------------------------
@@ -259,17 +266,20 @@ class Engine
             return $this->plainView('not_ready', 'not_ready_chain');
         }
 
+        $startedAt = $this->now();
         $view = $this->checkRow($row, 'page');
         $row = $this->store()->findInvoiceRowById((int) $row['id']) ?? $row;
         if ($row['state'] === 'open') {
             $locked = $this->store()->lock($this->orderLockName($orderId), 0);
             if ($locked) {
                 try {
-                    if (count($this->store()->listOutputs((int) $row['id'])) === 0) {
+                    $row = $this->store()->findInvoiceRowById((int) $row['id']) ?? $row;
+                    if (in_array((string) $row['state'], ['open', 'expired'], true) && count($this->store()->listOutputs((int) $row['id'])) === 0) {
                         $order = $this->order($orderId);
                         if (self::payable($order)) {
                             $before = $row['quote_at'] ?? null;
-                            $row = $this->ensureQuote($row, $order, true);
+                            // Without a fresh check, a customer who paid already could be asked to pay again.
+                            $row = $this->ensureQuote($row, $order, (int) ($row['last_check_ok_at'] ?? 0) >= $startedAt - self::PAGE_RECHECK_MIN_AGE);
                             if (($row['quote_at'] ?? null) !== $before) {
                                 $view = $this->viewFromStored($row, $order, ['_history_ok' => true]);
                             }
@@ -287,14 +297,15 @@ class Engine
     /**
      * The state of one order for the script of the payment page. Reads and checks the chain within the usual limits.
      *
-     * @return array the page view, or ['stale' => true] when the order has no payment row on this network
+     * @return array the page view, or ['stale' => true] when a new price is asked for an order without a payment row
      */
     public function pollView(int $orderId, string $action): array
     {
         $this->store()->ensureSchema();
         $row = $orderId > 0 ? $this->store()->findInvoiceRow($orderId, $this->network()) : null;
         if ($row === null) {
-            return ['stale' => true];
+            // No address could be given out yet: the open page tries again, as a reload would.
+            return $orderId > 0 && $action === '' ? $this->pageView($orderId) : ['stale' => true];
         }
         $mode = $action === 'requote' ? 'requote' : 'poll';
         if ($action === 'requote' && !$this->requoteDue($row)) {
@@ -308,6 +319,22 @@ class Engine
         }
 
         return $this->viewForBrowser($view);
+    }
+
+    /**
+     * The payment of this order was dropped and its invoice has expired. The order gets no new price, because the
+     * payment can still return: to pay again, the customer needs a new order.
+     */
+    public function needsNewOrder(int $orderId): bool
+    {
+        $store = $this->store();
+        $store->ensureSchema();
+        $row = $store->findInvoiceRow($orderId, $this->network());
+
+        return $row !== null && $row['quote_at'] !== null
+            && (in_array($row['state'], ['open', 'expired'], true) || ($row['state'] === 'review' && in_array($row['outcome'], ['short', 'late'], true)))
+            && $this->now() > (int) $row['quote_at'] + self::QUOTE_TTL
+            && $store->listOutputs((int) $row['id']) !== [] && $this->presentOutputs((int) $row['id']) === [];
     }
 
     /** Internal keys (they start with an underscore) never leave the server. */
@@ -487,7 +514,7 @@ class Engine
             $settled = (int) $row['quote_at'] + self::QUOTE_TTL;
             $need = ($now > $settled && (int) ($row['last_check_ok_at'] ?? 0) > $settled)
                 || $currency !== (string) $row['quote_currency']
-                || abs((float) $row['quote_fiat'] - $total) >= 0.005;
+                || abs((float) $row['quote_fiat'] - round($total, 2)) >= 0.005;
         }
         if (!$need) {
             return $row;
@@ -508,11 +535,13 @@ class Engine
             'quote_source' => $quoted['source'],
             'quote_at' => $now,
             'dropped_at' => null,
+            // An address that gets a price is watched, whatever the cron did in the meantime.
+            'state' => 'open',
         ]);
         $row = $store->findInvoiceRowById((int) $row['id']);
         if ($hadQuote) {
             // An order that was marked expired waits for payment again.
-            $this->event($row, 'requoted', '');
+            $this->event($row, 'requoted', 'Bitcoin SV (BSV): new price. The customer opened the payment page again.');
         }
 
         return $row;
@@ -530,7 +559,9 @@ class Engine
     {
         $store = $this->store();
         $lock = $this->orderLockName((int) $row['order_id']);
-        if (!$store->lock($lock, 0)) {
+        // A payment page that is opened twice at once: the second one waits for the address and the price of the first.
+        $wait = $mode === 'page' && ($row['state'] === 'new' || $row['quote_sats'] === null) ? 10 : 0;
+        if (!$store->lock($lock, $wait)) {
             $fresh = $store->findInvoiceRowById((int) $row['id']) ?? $row;
 
             return $this->viewFromStored($fresh, null, ['retry_in' => 5]);
@@ -562,15 +593,16 @@ class Engine
         $store = $this->store();
         $now = $this->now();
         $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+        unset($this->found[(int) $row['id']]);
         $order = $this->order((int) $row['order_id']);
+        $row = $this->finishSettled($row, $order);
         $state = (string) $row['state'];
 
         $payable = self::payable($order);
         if ($state === 'closed' && $payable && $this->presentOutputs((int) $row['id']) === []) {
             // The order can be paid again: open the row and start watching it.
-            $store->updateInvoiceRow((int) $row['id'], ['state' => 'open', 'watch_until' => null, 'next_check_at' => 0]);
-            $row = $store->findInvoiceRowById((int) $row['id']);
-            $state = 'open';
+            $row = $this->reopen($row);
+            $state = (string) $row['state'];
         }
         if ($state === 'paid' || $state === 'closed') {
             return $this->viewFromStored($row, $order);
@@ -578,8 +610,7 @@ class Engine
         if ($state === 'review') {
             if (in_array($mode, ['admin', 'page'], true) && $payable && empty($row['outcome'])) {
                 // The merchant set the order back to waiting for payment: the payments are judged again.
-                $store->updateInvoiceRow((int) $row['id'], ['state' => 'open']);
-                $row = $store->findInvoiceRowById((int) $row['id']);
+                $row = $this->reopen($row);
             } else {
                 return $this->viewFromStored($row, $order);
             }
@@ -610,6 +641,7 @@ class Engine
                 return $this->notReadyView($row, 'not_ready_chain');
             }
         } elseif ($this->shouldCall($row, $mode, $now)) {
+            $flags['checked_at'] = $this->now();
             try {
                 $address = (string) $row['address'];
                 $hist = $this->apiFor((string) $row['network'])->historyAll([$address])[$address] ?? null;
@@ -636,6 +668,28 @@ class Engine
         }
 
         return $this->evaluateAndSettle($row, $order, $flags);
+    }
+
+    /**
+     * A finished row waits for its payment again: the payments on it are judged again, and get their line again. The
+     * state comes last, so that a stop in between is made good by the next check.
+     */
+    private function reopen(array $row): array
+    {
+        foreach ($this->store()->listOutputs((int) $row['id']) as $o) {
+            if ((int) $o['counted'] !== 1 && (int) $o['noted'] === 1) {
+                $this->store()->updateOutput((int) $o['id'], ['noted' => 0]);
+            }
+        }
+        $this->store()->updateInvoiceRow((int) $row['id'], [
+            // Without a baseline the address was never shown: it is read first, as for a new row.
+            'state' => $row['issued_at'] === null ? 'new' : 'open',
+            'outcome' => null,
+            'watch_until' => null,
+            'next_check_at' => 0,
+        ]);
+
+        return $this->store()->findInvoiceRowById((int) $row['id']) ?? $row;
     }
 
     private function noteTemporary(array $row, TemporaryError $e): array
@@ -722,28 +776,33 @@ class Engine
         $store = $this->store();
         $now = $this->now();
         $cand = $this->candidates($row, $hist);
+        $this->found[(int) $row['id']] = $cand;
         $known = array_flip(self::decodeList($row['nomatch_txids'] ?? null));
         $changed = [];
 
         $complete = (bool) ($hist['complete'] ?? true);
-        $returned = false;
-        $anyGone = false;
         foreach ($store->listOutputs((int) $row['id']) as $o) {
             $txid = (string) $o['txid'];
             $known[$txid] = true;
             $present = array_key_exists($txid, $cand) ? 1 : 0;
             if ($present === 1) {
+                if (((int) $o['present'] === 0 || (string) ($row['invalid_txid'] ?? '') === $txid || $this->saidDropped($row, $o))
+                    && !$this->outputReturned($row, $o)) {
+                    $this->untold[(int) $row['id']] = true;
+                    continue;
+                }
                 $fields = ['present' => 1, 'last_seen_at' => $now, 'missing_since' => null];
                 if ((int) $o['present'] === 0) {
-                    // The payment is on the chain again: its confirmations are counted again too.
+                    // Its confirmations are counted again too.
                     $fields['conf6_at'] = null;
-                    $returned = true;
-                    $this->strayReturned($row, $o);
+                }
+                if ($cand[$txid] === null) {
+                    // In no block (any more).
+                    $fields += ['height' => null, 'block_time' => null];
                 }
                 $store->updateOutput((int) $o['id'], $fields);
             } elseif (!$complete) {
                 // An answer that cannot see the mempool never marks a payment as gone.
-                $anyGone = $anyGone || (int) $o['present'] === 0;
                 continue;
             } elseif ($o['missing_since'] === null) {
                 // One answer without the payment is not enough to drop it.
@@ -753,25 +812,28 @@ class Engine
                 continue;
             } elseif ((int) $o['present'] === 1 && $now - (int) $o['missing_since'] >= self::MISSING_AFTER) {
                 if ((string) $row['state'] !== 'paid' && (int) $row['credited'] !== 1) {
-                    // A payment that did not settle an order stops counting.
-                    $store->updateOutput((int) $o['id'], ['present' => 0]);
-                    $anyGone = true;
-                    $this->outputDropped($row, $o);
+                    // A payment that did not settle an order stops counting. Here and below the line on the order
+                    // comes before the mark: when it fails, or PHP stops, the next check does it again.
+                    if ($this->outputDropped($row, $o)) {
+                        $store->updateOutput((int) $o['id'], ['present' => 0]);
+                    } else {
+                        $this->untold[(int) $row['id']] = true;
+                    }
                     continue;
                 }
                 // The provider that answered no longer lists a payment that settled an order. The providers are
                 // asked for the transaction itself before it counts as gone.
                 $onChain = $this->transactionOnChain($row, $txid, isset($hist['source']) ? (string) $hist['source'] : null);
                 if ($onChain === true) {
-                    $store->updateOutput((int) $o['id'], ['missing_since' => $now]);
+                    $store->updateOutput((int) $o['id'], ['missing_since' => null]);
+                    $this->found[(int) $row['id']][$txid] = $o['height'] === null ? null : (int) $o['height'];
                 } elseif ($onChain === false) {
-                    $store->updateOutput((int) $o['id'], ['present' => 0]);
-                    $anyGone = true;
-                    $this->outputGone($row, $txid);
+                    if ($this->outputGone($row, $txid)) {
+                        $store->updateOutput((int) $o['id'], ['present' => 0]);
+                    } else {
+                        $this->untold[(int) $row['id']] = true;
+                    }
                 }
-            }
-            if ($present === 0 && (int) $o['present'] === 0) {
-                $anyGone = true;
             }
             if ($present === 1) {
                 $stored = $o['height'] === null ? null : (int) $o['height'];
@@ -779,10 +841,6 @@ class Engine
                     $changed[$txid] = true;
                 }
             }
-        }
-
-        if ($returned && !$anyGone && !empty($row['invalid_at'])) {
-            $this->clearInvalid($row);
         }
 
         $confirmed = [];
@@ -820,12 +878,11 @@ class Engine
     /**
      * A recorded output is no longer on the chain. A payment that settled the order flags the order invalid for
      * the merchant. Money that came after the payment only gets a note.
+     *
+     * @return bool false when the order could not be updated
      */
-    private function outputGone(array $row, string $txid): void
+    private function outputGone(array $row, string $txid): bool
     {
-        if ((string) $row['state'] !== 'paid' && (int) $row['credited'] !== 1) {
-            return;
-        }
         $outputs = array_values(array_filter(
             $this->store()->listOutputs((int) $row['id']),
             static fn (array $o): bool => (string) $o['txid'] === $txid
@@ -833,60 +890,74 @@ class Engine
         $counted = array_filter($outputs, static fn (array $o): bool => (int) $o['counted'] === 1);
         if ($outputs !== [] && $counted === []) {
             $sats = array_sum(array_map(static fn (array $o): int => (int) $o['sats'], $outputs));
-            $this->note($row, sprintf(
+
+            return $this->note($row, sprintf(
                 'Bitcoin SV (BSV) transaction reverted or dropped: %s BSV to %s (tx %s). It came after the payment of this order.',
                 self::bsv($sats),
                 (string) $row['address'],
                 $txid
             ));
-
-            return;
         }
-        try {
-            $store = $this->store();
-            $current = $store->findInvoiceRowById((int) $row['id']) ?? $row;
-            if (!empty($current['invalid_at']) && (string) $current['invalid_txid'] === $txid) {
-                // Another output of the same transaction was already reported.
-                return;
+        $store = $this->store();
+        $current = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+        if (!empty($current['invalid_at']) && (string) $current['invalid_txid'] === $txid) {
+            // Another output of the same transaction was already reported.
+            return true;
+        }
+        if (!$this->event($row, 'invalid', self::invalidMessage($txid)) && $this->order((int) $row['order_id']) !== null) {
+            return false;
+        }
+        $store->updateInvoiceRow((int) $row['id'], ['invalid_at' => $this->now(), 'invalid_txid' => $txid]);
+        $this->log('error', 'Bitcoin SV (BSV) payment for order #%s is invalid: transaction %s is no longer on the chain.', (string) $row['order_id'], $txid);
+
+        return true;
+    }
+
+    /**
+     * A payment that was reported as gone is on the chain again. Each transaction is told once.
+     *
+     * @return bool false when the order could not be updated
+     */
+    private function outputReturned(array $row, array $o): bool
+    {
+        $txid = (string) $o['txid'];
+        if ((int) $o['counted'] !== 1) {
+            return (int) $o['noted'] !== 1 || $this->note($row, sprintf(
+                'Bitcoin SV (BSV) transaction %s is on the chain again: %s BSV to %s.',
+                $txid . ':' . $o['vout'],
+                self::bsv((int) $o['sats']),
+                (string) $row['address']
+            ));
+        }
+        $store = $this->store();
+        $current = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+        $flagged = (string) ($current['invalid_txid'] ?? '') === $txid;
+        $left = null;
+        foreach ($store->listOutputs((int) $row['id']) as $other) {
+            if ((int) $other['counted'] !== 1 || (int) $other['id'] === (int) $o['id']) {
+                continue;
             }
-            $store->updateInvoiceRow((int) $row['id'], ['invalid_at' => $this->now(), 'invalid_txid' => $txid]);
-            $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
-            $this->log('error', 'Bitcoin SV (BSV) payment for order #%s is invalid: transaction %s is no longer on the chain.', (string) $row['order_id'], $txid);
-            $this->event($row, 'invalid', self::invalidMessage($txid));
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not record the invalid BSV payment: %s', $e->getMessage());
+            if ((string) $other['txid'] !== $txid) {
+                $left = (int) $other['present'] === 1 ? $left : (string) $other['txid'];
+            } elseif ((int) $other['present'] === 1 && !$flagged) {
+                // Told with the other output of this transaction.
+                return true;
+            }
         }
-    }
+        // The order gets its Settled status back when no part of its payment is missing any more.
+        $text = 'Payment valid again: transaction ' . $txid . ' is back on the chain.';
+        $told = $left === null && $this->order((int) $row['order_id']) !== null
+            ? $this->event($row, 'valid_again', $text)
+            : $this->note($row, $text);
+        if (!$told) {
+            return false;
+        }
+        if ($flagged || $left === null) {
+            $store->updateInvoiceRow((int) $row['id'], ['invalid_at' => $left === null ? null : $current['invalid_at'], 'invalid_txid' => $left]);
+        }
+        $this->log('info', 'Bitcoin SV (BSV) payment for order #%s is on the chain again (transaction %s).', (string) $row['order_id'], $txid);
 
-    /**
-     * Money that came after the payment and was dropped is on the chain again.
-     */
-    private function strayReturned(array $row, array $o): void
-    {
-        if ((int) $o['counted'] === 1 || (int) $o['noted'] !== 1) {
-            return;
-        }
-        $this->note($row, sprintf(
-            'Bitcoin SV (BSV) transaction %s is on the chain again: %s BSV to %s.',
-            (string) $o['txid'],
-            self::bsv((int) $o['sats']),
-            (string) $row['address']
-        ));
-    }
-
-    /**
-     * The transaction is back after it was marked invalid. The mark goes away.
-     */
-    private function clearInvalid(array $row): void
-    {
-        try {
-            $txid = (string) ($row['invalid_txid'] ?? '');
-            $this->store()->updateInvoiceRow((int) $row['id'], ['invalid_at' => null, 'invalid_txid' => null]);
-            $this->log('info', 'Bitcoin SV (BSV) payment for order #%s is on the chain again (transaction %s). The invalid flag is cleared.', (string) $row['order_id'], $txid);
-            $this->event($row, 'valid_again', 'Payment valid again: transaction ' . $txid . ' is back on the chain.');
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not clear the invalid BSV payment flag: %s', $e->getMessage());
-        }
+        return true;
     }
 
     private static function invalidMessage(string $txid): string
@@ -902,22 +973,25 @@ class Engine
     /**
      * A payment that was seen and then dropped out of the answers of the data services while the order is unpaid:
      * the order gets a note, and the payment page shows a line about it.
+     *
+     * @return bool false when the order could not be updated
      */
-    private function outputDropped(array $row, array $o): void
+    private function outputDropped(array $row, array $o): bool
     {
-        try {
-            $store = $this->store();
-            $store->updateInvoiceRow((int) $row['id'], ['dropped_at' => $this->now()]);
-            $row = $store->findInvoiceRowById((int) $row['id']) ?? $row;
-            $this->note($row, sprintf(
-                'Bitcoin SV (BSV) transaction reverted or dropped: %s BSV to %s (tx %s). Order remains unpaid.',
-                self::bsv((int) $o['sats']),
-                (string) $row['address'],
-                (string) $o['txid']
-            ));
-        } catch (\Throwable $e) {
-            $this->log('warning', 'Could not record the dropped BSV payment: %s', $e->getMessage());
+        $order = $this->order((int) $row['order_id']);
+        $told = $this->note($row, sprintf(
+            'Bitcoin SV (BSV) transaction reverted or dropped: %s BSV to %s (tx %s). %s',
+            self::bsv((int) $o['sats']),
+            (string) $row['address'],
+            $o['txid'] . ':' . $o['vout'],
+            ($order['state'] ?? '') === 'paid' ? 'Do not deliver until it is back on the chain.' : 'Order remains unpaid.'
+        ));
+        if (!$told) {
+            return false;
         }
+        $this->store()->updateInvoiceRow((int) $row['id'], ['dropped_at' => $this->now()]);
+
+        return true;
     }
 
     /**
@@ -970,6 +1044,7 @@ class Engine
             }
 
             $matched = false;
+            $new = [];
             foreach ((array) ($tx['vout'] ?? []) as $idx => $out) {
                 $hex = strtolower((string) ($out['scriptPubKey']['hex'] ?? ''));
                 $value = $out['value'] ?? 0;
@@ -981,11 +1056,10 @@ class Engine
                 $sats = (int) round((float) $value * self::SATOSHIS_PER_BSV);
                 $key = $txid . ':' . $vout;
                 if (isset($byKey[$key])) {
-                    $store->updateOutput((int) $byKey[$key]['id'], ['height' => $height, 'block_time' => $blockTime]);
                     continue;
                 }
                 $stamp = date('Y-m-d H:i:s');
-                $inserted = $store->insertOutput([
+                $new[] = [
                     'bsv_invoice_id' => (int) $row['id'],
                     'txid' => $txid,
                     'vout' => $vout,
@@ -994,15 +1068,23 @@ class Engine
                     'prev_check_at' => $row['last_check_ok_at'] === null ? null : (int) $row['last_check_ok_at'],
                     'last_seen_at' => $now,
                     'present' => 1,
-                    'height' => $height,
-                    'block_time' => $blockTime,
+                    'height' => null,
+                    'block_time' => null,
                     'created_at' => $stamp,
                     'updated_at' => $stamp,
-                ]);
-                if ($inserted) {
-                    $byKey[$key] = ['txid' => $txid, 'vout' => $vout];
-                } else {
-                    $this->log('warning', 'Bitcoin SV (BSV) output %s was already recorded for another order and is not counted again.', $key);
+                ];
+                $byKey[$key] = ['txid' => $txid, 'vout' => $vout];
+            }
+            foreach ($store->insertOutputs($new) as $key) {
+                unset($byKey[$key]);
+                $this->log('warning', 'Bitcoin SV (BSV) output %s was already recorded for another order and is not counted again.', $key);
+            }
+            if ($matched) {
+                // The block comes last: until then the transaction is read again, so no output of it is missed.
+                foreach ($store->listOutputs((int) $row['id']) as $o) {
+                    if ((string) $o['txid'] === $txid) {
+                        $store->updateOutput((int) $o['id'], ['height' => $height, 'block_time' => $blockTime]);
+                    }
                 }
             }
             $knownTx[$txid] = true;
@@ -1024,6 +1106,12 @@ class Engine
                 return false;
             }
         }
+        foreach ($store->listOutputs((int) $row['id']) as $o) {
+            if ($o['height'] === null && isset($cand[(string) $o['txid']])) {
+                // The history names a block, but the transaction itself could not be read yet.
+                return false;
+            }
+        }
 
         return true;
     }
@@ -1033,7 +1121,40 @@ class Engine
     // ------------------------------------------------------------------
 
     /**
-     * $checkOkAt is the time of the check that just answered in full, or null when there was none.
+     * The block of a payment. Null while it is in none, and also while the last answer did not list the payment: it may
+     * have left the chain, so new blocks do not count for it.
+     */
+    private static function blockOf(array $o): ?int
+    {
+        return $o['height'] === null || $o['missing_since'] !== null ? null : (int) $o['height'];
+    }
+
+    /**
+     * Whether the check that runs now found the payment in the block that is stored for it. The block of an earlier
+     * check is not enough: the payment can have left the chain, or moved to another block, since then.
+     */
+    private function foundNow(array $o): bool
+    {
+        $block = self::blockOf($o);
+
+        return $block !== null && ($this->found[(int) $o['bsv_invoice_id']][(string) $o['txid']] ?? null) === $block;
+    }
+
+    /** Whether that is so for every payment that settles the order. If not, the next check settles it. */
+    private function countedFoundNow(array $ev): bool
+    {
+        $counted = array_flip((array) $ev['eval']['counted']);
+        foreach ($ev['outputs'] as $o) {
+            if (isset($counted[$o['txid'] . ':' . $o['vout']]) && !$this->foundNow($o)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * $checkOkAt is the time at which the check that answered in full was asked, or null when there was none.
      *
      * @return array{eval: array, outputs: list<array>, total: float, currency: string, quote: ?array, any_outputs: bool, tip: ?int}
      */
@@ -1072,7 +1193,7 @@ class Engine
                 'sats' => (int) $o['sats'],
                 'first_seen_at' => (int) $o['first_seen_at'],
                 'prev_check_at' => $o['prev_check_at'] === null ? null : (int) $o['prev_check_at'],
-                'height' => $o['height'] === null ? null : (int) $o['height'],
+                'height' => self::blockOf($o),
             ], $outputs),
             $this->minConfirmations,
             $this->tolerancePct,
@@ -1096,7 +1217,8 @@ class Engine
         if ($row['quote_sats'] === null && $mode !== 'batch') {
             $row = $this->ensureQuote($row, $order, false);
         }
-        $checkOkAt = !empty($flags['checked']) && $flags['resolved'] ? $now : null;
+        // Not the time of now: settling another order of the same cron run can take minutes (emails).
+        $checkOkAt = !empty($flags['checked']) && $flags['resolved'] ? (int) $flags['checked_at'] : null;
         $ev = $this->evaluateRow($row, $order, $checkOkAt);
         $eval = $ev['eval'];
         $receivedBefore = (int) $row['received_sats'];
@@ -1107,7 +1229,7 @@ class Engine
         ];
         if (!empty($flags['checked'])) {
             if ($flags['resolved']) {
-                $fields['last_check_ok_at'] = $now;
+                $fields['last_check_ok_at'] = $checkOkAt;
                 $fields['check_errors'] = 0;
                 $fields['last_error'] = null;
                 $fields['next_check_at'] = $now + ($eval['state'] === 'seen' ? self::RECHECK_SEEN : self::RECHECK_ACTIVE);
@@ -1118,19 +1240,23 @@ class Engine
         $store->updateInvoiceRow((int) $row['id'], $fields);
         $row = $store->findInvoiceRowById((int) $row['id']);
 
-        if (in_array($eval['state'], ['short', 'late'], true) && $row['state'] === 'open') {
+        // A payment that the last check did not list is looked at once more before the order is closed over it.
+        $missing = array_filter($ev['outputs'], static fn (array $o): bool => $o['missing_since'] !== null) !== [];
+        if (in_array($eval['state'], ['short', 'late'], true) && $row['state'] === 'open' && !$missing) {
             $row = $this->finishUnsettled($row, $ev, (string) $eval['state']);
 
             return $this->viewFromStored($row, $order, ['_history_ok' => false]);
         }
         if ($eval['state'] === 'seen' && $row['state'] === 'open' && $row['quote_at'] !== null
-            && $now > (int) $row['quote_at'] + self::QUOTE_TTL + self::MONITOR) {
-            // A full payment in time that did not get its confirmations within the monitoring period.
+            && (int) $row['last_check_ok_at'] > (int) $row['quote_at'] + self::QUOTE_TTL + self::MONITOR
+            && ($this->minConfirmations < 2 || $ev['tip'] !== null) && !$missing) {
+            // A full payment in time that did not get its confirmations within the monitoring period, as a check
+            // that was made after it shows.
             $row = $this->finishUnsettled($row, $ev, 'unconfirmed');
 
             return $this->viewFromStored($row, $order, ['_history_ok' => false]);
         }
-        if (!empty($eval['paid']) && $row['state'] === 'open') {
+        if (!empty($eval['paid']) && $row['state'] === 'open' && $this->countedFoundNow($ev)) {
             $row = $this->settle($row, $ev);
             if (in_array($row['state'], ['paid', 'review', 'closed'], true)) {
                 return $this->viewFromStored($row, $order, ['_history_ok' => !empty($flags['history_ok'])]);
@@ -1140,11 +1266,12 @@ class Engine
         } elseif ($eval['state'] === 'seen' && $row['state'] === 'open' && (int) $eval['received_sats'] !== $receivedBefore) {
             // The full amount reached the address in time: the order waits for the confirmations.
             $this->event($row, 'seen', $this->recordNote($row, $ev));
-        } elseif ($mode === 'batch' && $row['state'] === 'open' && $eval['state'] === 'expired' && empty($ev['any_outputs'])) {
-            // The invoice expired with no payment and nobody has the payment page open.
+        } elseif ($mode === 'batch' && $row['state'] === 'open' && $eval['state'] === 'expired' && $checkOkAt !== null) {
+            // The invoice expired with no payment, as a complete check shows, and nobody has the payment page open.
             $this->event($row, 'expired', sprintf(
-                'Bitcoin SV (BSV) price expired without payment to %s. The address is watched for 24 hours; the customer can open the payment page again for a new price.',
-                (string) $row['address']
+                'Bitcoin SV (BSV) price expired without payment to %s. The address is watched for 24 hours; the customer can %s.',
+                (string) $row['address'],
+                empty($ev['any_outputs']) ? 'open the payment page again for a new price' : 'place the order again from the checkout'
             ));
         }
 
@@ -1173,12 +1300,16 @@ class Engine
             // arrived, part of it after the invoice expired) or "unconfirmed" (a full payment in time that did not get
             // its confirmations within the monitoring period). The order stays unpaid in all three.
             $view['outcome'] = $row['outcome'] ?? null;
-            if (!$paid && in_array($view['outcome'], ['short', 'late'], true)) {
-                $view['msg'] = 'closed_' . $view['outcome'];
-            } elseif (!$paid && $view['outcome'] === 'unconfirmed') {
-                $view['msg'] = 'invoice_expired';
-            }
             $view['txid'] = $this->firstTxid($row);
+            if (!$paid && in_array($view['outcome'], ['short', 'late', 'unconfirmed'], true)) {
+                $view['msg'] = 'closed_' . $view['outcome'];
+                if ($view['txid'] === null && $view['outcome'] !== 'unconfirmed') {
+                    // The payment was dropped after that: nothing arrived for this invoice.
+                    $view['state'] = 'expired';
+                    $view['msg'] = 'invoice_expired';
+                    $view['dropped'] = true;
+                }
+            }
 
             return $view + ['_history_ok' => false];
         }
@@ -1313,11 +1444,13 @@ class Engine
     {
         $required = $this->minConfirmations;
         $tip = $ev['tip'] ?? null;
+        // Not a payment that the last check did not list: it comes later when it is there after all.
+        $outputs = array_filter($ev['outputs'], static fn (array $o): bool => $o['missing_since'] === null);
         $note = sprintf(
             'Bitcoin SV (BSV) payment to %s. Received %s BSV of %s BSV.',
             $row['address'],
-            self::bsv((int) $ev['eval']['received_sats']),
-            self::bsv($ev['quote'] === null ? 0 : $ev['quote']['sats'])
+            self::bsv((int) array_sum(array_column($outputs, 'sats'))),
+            self::bsv((int) ($ev['eval']['target_sats'] ?? 0))
         );
         if ($row['quote_rate'] !== null) {
             $note .= sprintf(
@@ -1330,13 +1463,14 @@ class Engine
         }
         $note .= ' Outputs: ';
         $first = true;
-        foreach ($ev['outputs'] as $o) {
-            if ($o['height'] === null) {
+        foreach ($outputs as $o) {
+            $block = self::blockOf($o);
+            if ($block === null) {
                 $state = 'unconfirmed, 0 / ' . $required . ' confirmations';
             } else {
                 // The count stops at the confirmations required.
-                $count = $tip === null ? 1 : max(1, (int) $tip - (int) $o['height'] + 1);
-                $state = 'block ' . $o['height'] . ', ' . min($required, $count) . ' / ' . $required . ' confirmations';
+                $count = $tip === null ? 1 : max(1, (int) $tip - $block + 1);
+                $state = 'block ' . $block . ', ' . min($required, $count) . ' / ' . $required . ' confirmations';
             }
             $entry = ($first ? '' : '; ') . $o['txid'] . ':' . $o['vout'] . ' ' . $o['sats'] . ' sats (' . $state . ')';
             if (strlen($note) + strlen($entry) > 3000) {
@@ -1382,34 +1516,68 @@ class Engine
      */
     private function finishUnsettled(array $row, array $ev, string $kind): array
     {
+        // Not the order as it was before the check: the merchant can have changed it since.
+        $order = $this->order((int) $row['order_id']);
+        if (!self::payable($order)) {
+            return $this->closeOrReview($row, $order);
+        }
+        if (($row['outcome'] ?? null) !== $kind) {
+            // The outcome comes first, then the order, and the state of the row last. When one of them fails, or PHP
+            // stops here, the next check goes on from there.
+            $this->store()->updateInvoiceRow((int) $row['id'], ['outcome' => $kind]);
+
+            return $this->recordUnsettled(['outcome' => $kind] + $row, $ev, false);
+        }
+
+        return $this->recordUnsettled($row, $ev, true);
+    }
+
+    /** $again: an earlier check was here already and can have written the record. */
+    private function recordUnsettled(array $row, array $ev, bool $again): array
+    {
         $store = $this->store();
+        $kind = (string) $row['outcome'];
         $received = (int) $ev['eval']['received_sats'];
-        $quoted = (int) $ev['quote']['sats'];
-        $txid = (string) ($ev['outputs'][0]['txid'] ?? '');
+        $txids = implode(', ', array_unique(array_column($ev['outputs'], 'txid')));
+        if ($kind === 'unconfirmed') {
+            $start = self::INVALID_TEXT . "\n";
+            $text = $start . $this->recordNote($row, $ev);
+        } elseif ($kind === 'late') {
+            $start = self::LATE_TEXT . "\n";
+            $text = $start . $this->recordNote($row, $ev);
+        } else {
+            $start = 'Bitcoin SV (BSV) underpayment: ';
+            $text = $start . sprintf(
+                'received %s BSV of %s BSV expected to %s (tx %s). The order remains unpaid. Settle it with the customer.',
+                self::bsv($received),
+                self::bsv((int) $ev['eval']['target_sats']),
+                (string) $row['address'],
+                $txids
+            );
+        }
+        $record = $again ? $this->platform->lastRecordWith((int) $row['order_id'], $start) : null;
+        if ($record === null) {
+            if (!$this->event($row, $kind, $text)) {
+                return $row;
+            }
+            $record = $text;
+        }
+        if ($kind === 'unconfirmed') {
+            $this->log('warning', 'Bitcoin SV (BSV) order #%s has payments that failed to confirm on time.', (string) $row['order_id']);
+        }
+        foreach ($ev['outputs'] as $o) {
+            // A long record does not list every payment: the next check gives the others a line of their own.
+            if (str_contains($record, $kind === 'short' ? (string) $o['txid'] : $o['txid'] . ':' . $o['vout'] . ' ')) {
+                $store->updateOutput((int) $o['id'], ['noted' => 1]);
+            }
+        }
         $store->updateInvoiceRow((int) $row['id'], [
             'state' => 'review',
-            'outcome' => $kind,
             'watch_until' => $this->watchEnd($row),
             'next_check_at' => $this->now() + self::WATCH_INTERVAL,
         ]);
-        $row = $store->findInvoiceRowById((int) $row['id']);
-        if ($kind === 'unconfirmed') {
-            $text = self::INVALID_TEXT . "\n" . $this->recordNote($row, $ev);
-            $this->log('warning', 'Bitcoin SV (BSV) order #%s has payments that failed to confirm on time.', (string) $row['order_id']);
-        } elseif ($kind === 'late') {
-            $text = self::LATE_TEXT . "\n" . $this->recordNote($row, $ev);
-        } else {
-            $text = sprintf(
-                'Bitcoin SV (BSV) underpayment: received %s BSV of %s BSV expected to %s (tx %s). The order remains unpaid. Settle it with the customer.',
-                self::bsv($received),
-                self::bsv($quoted),
-                (string) $row['address'],
-                $txid
-            );
-        }
-        $this->event($row, $kind, $text);
 
-        return $row;
+        return $store->findInvoiceRowById((int) $row['id']) ?? $row;
     }
 
     /** The end of the monitoring of an address: 24 hours after the invoice expired, and at least a few more passes. */
@@ -1422,6 +1590,9 @@ class Engine
 
     /**
      * Marks the order paid. The order lock is held.
+     *
+     * The payment is marked before the order is changed. When PHP stops in between, the next check finds the mark and
+     * looks whether the order was changed (finishSettled).
      */
     private function settle(array $row, array $ev): array
     {
@@ -1433,45 +1604,165 @@ class Engine
 
         // More satoshis than the price asked for: the order is paid as usual and the surplus is noted.
         $over = (int) ($ev['eval']['over_sats'] ?? 0);
-        if ($over > 0 && (int) ($row['paid_over'] ?? 0) === 0) {
-            $store->updateInvoiceRow((int) $row['id'], ['paid_over' => $over, 'paid_over_fiat' => number_format((float) $ev['eval']['over_fiat'], 2, '.', '')]);
-            $row = $store->findInvoiceRowById((int) $row['id']);
+        $fields = ['credited' => 1, 'outcome' => null];
+        if ($over > 0) {
+            $fields += ['paid_over' => $over, 'paid_over_fiat' => number_format((float) $ev['eval']['over_fiat'], 2, '.', '')];
         }
-        $text = $this->recordNote($row, $ev);
-        if (!$this->event($row, $over > 0 ? 'settled_over' : 'settled', $text)) {
-            // The next check tries again.
-            $this->log('warning', 'Bitcoin SV (BSV) settlement of order #%s failed. The next check tries again.', (string) $row['order_id']);
-
-            return $store->findInvoiceRowById((int) $row['id']) ?? $row;
-        }
-
-        $store->updateInvoiceRow((int) $row['id'], [
-            'credited' => 1,
-            'state' => 'paid',
-            'paid_at' => $this->now(),
-            'watch_until' => $this->watchEnd($row),
-            'next_check_at' => $this->now() + self::WATCH_INTERVAL,
-        ]);
         $counted = array_flip((array) ($ev['eval']['counted'] ?? []));
         foreach ($ev['outputs'] as $o) {
             if (isset($counted[$o['txid'] . ':' . $o['vout']])) {
                 $store->updateOutput((int) $o['id'], ['counted' => 1]);
             }
         }
+        // The row comes last: its mark says that every payment has one.
+        $store->updateInvoiceRow((int) $row['id'], $fields);
+        $row = $store->findInvoiceRowById((int) $row['id']);
+        if (!$this->event($row, $over > 0 ? 'settled_over' : 'settled', $this->recordNote($row, $ev))) {
+            $row = $this->finishSettled($row, $this->order((int) $row['order_id']));
+            if ($row['state'] !== 'paid') {
+                $this->log('warning', 'Bitcoin SV (BSV) settlement of order #%s failed. The next check tries again.', (string) $row['order_id']);
+            }
+
+            return $row;
+        }
+
+        return $this->markPaid($row);
+    }
+
+    /** The order was set to its Settled status. */
+    private function markPaid(array $row): array
+    {
+        $store = $this->store();
+        $store->updateInvoiceRow((int) $row['id'], [
+            'state' => 'paid',
+            'paid_at' => $this->now(),
+            'watch_until' => $this->watchEnd($row),
+            'next_check_at' => $this->now() + self::WATCH_INTERVAL,
+        ]);
+        $row = $store->findInvoiceRowById((int) $row['id']);
         $this->log('info', 'Bitcoin SV (BSV) payment settled order #%s', (string) $row['order_id']);
-        if ($over > 0) {
-            $this->log('info', 'Bitcoin SV (BSV) payment for order #%s was over the amount due: %s', (string) $row['order_id'], self::paidOverMessage($over, (float) $ev['eval']['over_fiat'], (string) $ev['currency']));
+        if ((int) $row['paid_over'] > 0) {
+            $this->log('info', 'Bitcoin SV (BSV) payment for order #%s was over the amount due: %s', (string) $row['order_id'], self::paidOverMessage((int) $row['paid_over'], (float) $row['paid_over_fiat'], (string) $row['quote_currency']));
         }
         // Money that arrived but was not part of the payment (late, or not confirmed enough) gets a note.
-        $after = $this->order((int) $row['order_id']);
-        $paidRow = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+        $this->recordStrays($row);
+
+        return $store->findInvoiceRowById((int) $row['id']);
+    }
+
+    /** The order was not changed: its payments are judged again. */
+    private function unmark(array $row): array
+    {
+        $store = $this->store();
+        $store->updateInvoiceRow((int) $row['id'], ['credited' => 0, 'paid_over' => 0, 'paid_over_fiat' => null]);
         foreach ($store->listOutputs((int) $row['id']) as $o) {
-            if ((int) $o['present'] === 1 && !isset($counted[$o['txid'] . ':' . $o['vout']])) {
-                $this->recordStray($paidRow, $o, $after);
+            if ((int) $o['counted'] === 1) {
+                $store->updateOutput((int) $o['id'], ['counted' => 0]);
             }
         }
 
-        return $store->findInvoiceRowById((int) $row['id']);
+        return $store->findInvoiceRowById((int) $row['id']) ?? $row;
+    }
+
+    /**
+     * An open row with the marks of settle(). With the mark on the row, the order tells whether it was set to its
+     * Settled status. With marks on payments only, PHP stopped before the order was touched.
+     */
+    private function finishSettled(array $row, ?array $order): array
+    {
+        if ((string) $row['state'] !== 'open') {
+            return $row;
+        }
+        if ((int) $row['credited'] !== 1) {
+            $marked = array_filter($this->store()->listOutputs((int) $row['id']), static fn (array $o): bool => (int) $o['counted'] === 1);
+
+            return $marked === [] ? $row : $this->unmark($row);
+        }
+        if ($order === null || $order['state'] !== 'paid') {
+            return $this->unmark($row);
+        }
+        // PHP can have stopped after the status and before the record. Without its record the row keeps its mark.
+        $record = $this->platform->lastRecordWith((int) $row['order_id'], 'payment to ' . $row['address'] . '. Received');
+        if (($record === null || str_contains($record, 'waiting for settlement'))
+            && !$this->note($row, $this->recordNote($row, $this->evaluateRow($row, $order)))) {
+            throw new \RuntimeException('The record of the payment could not be written to the order.');
+        }
+
+        return $this->markPaid($row);
+    }
+
+    /** One note for each payment on a paid or closed row that is not part of the payment of the order and has none yet. */
+    private function recordStrays(array $row): void
+    {
+        // Version 1.0.0 marked the payment of a paid order last: when PHP stopped before that, no payment has the mark.
+        $unmarked = $row['state'] === 'paid'
+            && array_filter($this->store()->listOutputs((int) $row['id']), static fn (array $o): bool => (int) $o['counted'] === 1) === [];
+        foreach ($this->presentOutputs((int) $row['id']) as $o) {
+            if ((int) $o['noted'] === 1 || (int) $o['counted'] === 1) {
+                continue;
+            }
+            try {
+                if ($unmarked && $this->isRecorded($row, $o)) {
+                    $this->store()->updateOutput((int) $o['id'], ['counted' => 1]);
+                    continue;
+                }
+                if ($o['missing_since'] !== null) {
+                    // The last check did not list it: the next one shows whether it arrived.
+                    $this->untold[(int) $row['id']] = true;
+                    continue;
+                }
+                // Not the order as it was at the start of the cron run: settling other orders can take minutes.
+                $order = $this->order((int) $row['order_id']);
+                if (!empty($row['outcome']) && $this->isRecorded($row, $o)) {
+                    // Named in the record of the late order, or by version 1.0.0, which did not mark these payments.
+                    $this->store()->updateOutput((int) $o['id'], ['noted' => 1]);
+                    continue;
+                }
+                $this->recordStray($row, $o, $order);
+            } catch (\Throwable $e) {
+                $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+            }
+        }
+    }
+
+    /** The last record of the order about this payment, or null. */
+    private function lastRecordOf(array $row, array $o): ?string
+    {
+        $orderId = (int) $row['order_id'];
+        $output = $o['txid'] . ':' . $o['vout'];
+        $record = $this->platform->lastRecordWith($orderId, (string) $o['txid']);
+        if ($record !== null && str_contains($record, $o['txid'] . ':') && !str_contains($record, $output)) {
+            // The last record is about another output of the same transaction.
+            $record = $this->platform->lastRecordWith($orderId, $output);
+        }
+
+        return $record;
+    }
+
+    /** Whether the order already says that this payment was dropped, but PHP stopped before the payment was marked. */
+    private function saidDropped(array $row, array $o): bool
+    {
+        return $o['missing_since'] !== null && (int) $o['noted'] === 1 && (int) $o['counted'] !== 1
+            && str_contains((string) $this->lastRecordOf($row, $o), 'reverted or dropped');
+    }
+
+    /** Whether the last record of the order about this payment says that it arrived (and not that it was dropped). */
+    private function isRecorded(array $row, array $o): bool
+    {
+        $orderId = (int) $row['order_id'];
+        $record = $this->lastRecordOf($row, $o);
+        if ($record === null && $row['outcome'] === 'short'
+            && preg_match('/received ([0-9.]+) BSV of/', (string) $this->platform->lastRecordWith($orderId, 'BSV expected to ' . $row['address']), $m) === 1) {
+            // Version 1.0.0 named the first payment and the total of all: this one belongs to it when it is in that total.
+            $total = 0;
+            foreach ($this->store()->listOutputs((int) $row['id']) as $other) {
+                $total += (int) $other['id'] <= (int) $o['id'] ? (int) $other['sats'] : 0;
+            }
+
+            return $total <= (int) round((float) $m[1] * self::SATOSHIS_PER_BSV);
+        }
+
+        return $record !== null && !str_contains($record, 'reverted or dropped');
     }
 
     /**
@@ -1483,8 +1774,8 @@ class Engine
             return;
         }
         $txid = (string) $o['txid'];
-        $amount = self::bsv((int) $o['sats']) . ' BSV to ' . (string) $row['address'] . ' (tx ' . $txid . ', '
-            . ($o['height'] === null ? 'unconfirmed' : 'block ' . $o['height']) . ')';
+        $amount = self::bsv((int) $o['sats']) . ' BSV to ' . (string) $row['address'] . ' (tx ' . $txid . ':' . (int) $o['vout'] . ', '
+            . (self::blockOf($o) === null ? 'unconfirmed' : 'block ' . $o['height']) . ')';
         $state = $order === null ? 'deleted' : (string) $order['state'];
         $paidByGateway = (string) $row['state'] === 'paid' || (int) $row['credited'] === 1;
         if ($state === 'paid' && !$paidByGateway) {
@@ -1501,7 +1792,10 @@ class Engine
                 $text = 'Bitcoin SV (BSV) payment of ' . $amount . ' arrived while the order is "' . $status . '". It was not marked paid; please review.';
             }
         }
-        if ($this->note($row, $text)) {
+        // The same line can be there from a check that PHP stopped, before the payment got its block.
+        $plain = static fn (string $line): string => (string) preg_replace('/, (unconfirmed|block \d+)\)/', ')', $line);
+        $last = (string) $this->platform->lastRecordWith((int) $row['order_id'], $txid . ':' . $o['vout']);
+        if (str_ends_with($plain($last), $plain($text)) || $this->note($row, $text)) {
             $this->store()->updateOutput((int) $o['id'], ['noted' => 1]);
         }
     }
@@ -1541,8 +1835,7 @@ class Engine
     private function closeOrReview(array $row, ?array $order): array
     {
         $store = $this->store();
-        $present = $this->presentOutputs((int) $row['id']);
-        if ($present === []) {
+        if ($this->presentOutputs((int) $row['id']) === []) {
             if ($row['state'] !== 'closed') {
                 $store->updateInvoiceRow((int) $row['id'], [
                     'state' => 'closed',
@@ -1556,16 +1849,18 @@ class Engine
         if ($row['state'] === 'paid') {
             return $row;
         }
-
-        $store->updateInvoiceRow((int) $row['id'], ['state' => 'review']);
-        $row = $store->findInvoiceRowById((int) $row['id']);
-        foreach ($present as $o) {
-            try {
-                $this->recordStray($row, $o, $order);
-            } catch (\Throwable $e) {
-                $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
-            }
+        if ($row['state'] === 'open' && !empty($row['outcome']) && $order !== null && $order['state'] === 'closed') {
+            // The order got the status of its outcome already.
+            return $this->recordUnsettled($row, $this->evaluateRow($row, $order), true);
         }
+
+        $store->updateInvoiceRow((int) $row['id'], [
+            'state' => 'review',
+            'watch_until' => $this->watchEnd($row),
+            'next_check_at' => $this->now() + self::WATCH_INTERVAL,
+        ]);
+        $row = $store->findInvoiceRowById((int) $row['id']);
+        $this->recordStrays($row);
 
         return $row;
     }
@@ -1634,6 +1929,7 @@ class Engine
         }
 
         try {
+            $this->adoptOldRows();
             $this->expireDormant($now);
             $this->runBatchRows($store->listDueRows($now), false);
             $this->runBatchRows($store->listWatchRows($now), true);
@@ -1668,35 +1964,39 @@ class Engine
                             continue;
                         }
                         $locked[] = $name;
-                        $row = $store->findInvoiceRowById((int) $row['id']);
-                        if ($row === null) {
-                            continue;
-                        }
-                        $order = $this->order((int) $row['order_id']);
-                        if ($watch) {
-                            if (in_array($row['state'], ['paid', 'closed'], true) || ($row['state'] === 'review' && !empty($row['outcome']))) {
-                                $work[(string) $row['address']] = [$row, $order];
+                        try {
+                            $fresh = $store->findInvoiceRowById((int) $row['id']);
+                            if ($fresh === null) {
+                                continue;
                             }
-                            continue;
+                            unset($this->found[(int) $row['id']]);
+                            $order = $this->order((int) $row['order_id']);
+                            $row = $this->finishSettled($fresh, $order);
+                            if ($watch) {
+                                if (in_array($row['state'], ['paid', 'closed', 'review'], true)) {
+                                    $work[(string) $row['address']] = [$row, $order];
+                                }
+                            } elseif ($row['state'] === 'open') {
+                                if (self::payable($order)) {
+                                    $work[(string) $row['address']] = [$row, $order];
+                                } else {
+                                    $this->refreshThenClose($row, $order, 'admin');
+                                }
+                            }
+                        } catch (\Throwable $e) {
+                            $this->checkFailed($row, $e);
                         }
-                        if ($row['state'] !== 'open') {
-                            continue;
-                        }
-                        if (!self::payable($order)) {
-                            $this->refreshThenClose($row, $order, 'admin');
-                            continue;
-                        }
-                        $work[(string) $row['address']] = [$row, $order];
                     }
                     if ($work === []) {
                         continue;
                     }
 
+                    $checkedAt = $this->now();
                     try {
                         $histories = $api->historyAll(array_keys($work));
                     } catch (TemporaryError $e) {
                         foreach ($work as [$row]) {
-                            $this->noteTemporary($row, $e);
+                            $this->checkLater($row, $e);
                         }
                         $this->logNoProvider($api);
                         break;
@@ -1707,10 +2007,15 @@ class Engine
                     foreach ($work as $address => [$row, $order]) {
                         $h = $histories[$address] ?? null;
                         if ($h === null || empty($h['ok'])) {
-                            $this->noteTemporary($row, new TemporaryError('The chain data provider returned no history for the address.'));
+                            $this->checkLater($row, new TemporaryError('The chain data provider returned no history for the address.'));
                             continue;
                         }
-                        $fetch = $this->txidsToFetch($row, $h);
+                        try {
+                            $fetch = $this->txidsToFetch($row, $h);
+                        } catch (\Throwable $e) {
+                            $this->checkFailed($row, $e);
+                            continue;
+                        }
                         $ready[$address] = [$row, $order, $h];
                         foreach ($fetch as $txid) {
                             $merged[$txid] = true;
@@ -1723,29 +2028,32 @@ class Engine
                             $txs = $api->txDetails(array_slice(array_map('strval', array_keys($merged)), 0, self::MAX_NEW_TXIDS_PER_CHECK));
                         } catch (TemporaryError $e) {
                             foreach ($ready as [$row]) {
-                                $this->noteTemporary($row, $e);
+                                $this->checkLater($row, $e);
                             }
                             break;
                         }
                     }
 
                     foreach ($ready as [$row, $order, $h]) {
-                        $before = count($store->listOutputs((int) $row['id']));
-                        $resolved = $this->applyChainData($row, $h, $txs) && ($h['complete'] ?? true);
-                        $row = $store->findInvoiceRowById((int) $row['id']);
-                        if ($watch) {
-                            $this->afterWatch($row, $order, $before);
-                            continue;
+                        try {
+                            $resolved = $this->applyChainData($row, $h, $txs) && ($h['complete'] ?? true);
+                            $row = $store->findInvoiceRowById((int) $row['id']);
+                            if ($watch) {
+                                $this->afterWatch($row, $order, $resolved ? $checkedAt : null);
+                                continue;
+                            }
+                            $delayed = !($h['complete'] ?? true);
+                            if ($delayed) {
+                                $row = $this->noteTemporary($row, new TemporaryError('Only a provider that sees confirmed payments answered.'));
+                            }
+                            // An incomplete answer keeps the wait that noteTemporary() set.
+                            $this->evaluateAndSettle($row, $order, [
+                                'mode' => 'batch', 'checked' => !$delayed, 'checked_at' => $checkedAt, 'resolved' => $resolved,
+                                'delayed' => $delayed, 'history_ok' => $resolved,
+                            ]);
+                        } catch (\Throwable $e) {
+                            $this->checkFailed($row, $e);
                         }
-                        $delayed = !($h['complete'] ?? true);
-                        if ($delayed) {
-                            $row = $this->noteTemporary($row, new TemporaryError('Only a provider that sees confirmed payments answered.'));
-                        }
-                        // An incomplete answer keeps the wait that noteTemporary() set.
-                        $this->evaluateAndSettle($row, $order, [
-                            'mode' => 'batch', 'checked' => !$delayed, 'resolved' => $resolved,
-                            'delayed' => $delayed, 'history_ok' => $resolved,
-                        ]);
                     }
                 } finally {
                     foreach ($locked as $name) {
@@ -1753,6 +2061,23 @@ class Engine
                     }
                 }
             }
+        }
+    }
+
+    /** One order whose check fails does not stop the cron run for the others, and does not stay first in line. */
+    private function checkFailed(array $row, \Throwable $e): void
+    {
+        $this->log('warning', 'Bitcoin SV (BSV): the check of order #%s stopped: %s', (string) $row['order_id'], $e->getMessage());
+        $this->checkLater($row, new TemporaryError('The check stopped with an error. The error log of the shop has the details.'));
+    }
+
+    /** In a cron run: the next check of this order waits a little. */
+    private function checkLater(array $row, TemporaryError $e): void
+    {
+        try {
+            $this->noteTemporary($row, $e);
+        } catch (\Throwable $error) {
+            $this->log('warning', 'Bitcoin SV (BSV): order #%s could not be updated: %s', (string) $row['order_id'], $error->getMessage());
         }
     }
 
@@ -1771,39 +2096,57 @@ class Engine
 
     /**
      * A paid or closed row was checked again. New money gets a note of its own.
+     *
+     * @param ?int $checkedAt the time at which the chain was asked, or null when the answer was not complete
      */
-    private function afterWatch(array $row, ?array $order, int $outputsBefore): void
+    private function afterWatch(array $row, ?array $order, ?int $checkedAt): void
     {
         $store = $this->store();
         $now = $this->now();
-        $store->updateInvoiceRow((int) $row['id'], [
-            'next_check_at' => $now + self::WATCH_INTERVAL,
-            'last_check_ok_at' => $now,
-            'check_errors' => 0,
-            'last_error' => null,
-        ]);
+        $store->updateInvoiceRow((int) $row['id'], ['next_check_at' => $now + self::WATCH_INTERVAL]);
         $waiting = $row['state'] === 'paid' && $this->trackConfirmations($row);
-        $this->recordNewOutputs($row, $order, $outputsBefore);
+        $this->recordNewOutputs($row, $order);
         $fresh = $store->findInvoiceRowById((int) $row['id']) ?? $row;
+        $fields = [];
+        $told = !isset($this->untold[(int) $row['id']]);
+        unset($this->untold[(int) $row['id']]);
+        if ($checkedAt !== null && $told && ($fresh['state'] === 'open' || $this->unhandledOutputs((int) $row['id']) === [])) {
+            // The time of the check comes last: a row whose watch is over is listed until everything has its note.
+            $fields = ['last_check_ok_at' => $checkedAt, 'check_errors' => 0, 'last_error' => null];
+        }
         if ($waiting) {
             // Payments of a paid order are read until each has 6 confirmations.
-            $store->updateInvoiceRow((int) $row['id'], ['watch_until' => max((int) ($fresh['watch_until'] ?? 0), $now + 2 * self::WATCH_INTERVAL)]);
+            $fields['watch_until'] = max((int) ($fresh['watch_until'] ?? 0), $now + 2 * self::WATCH_INTERVAL);
+        }
+        if ($fields !== []) {
+            $store->updateInvoiceRow((int) $row['id'], $fields);
         }
     }
 
-    private function recordNewOutputs(array $row, ?array $order, int $outputsBefore): void
+    /** The payments on the chain that are not part of the payment of the order and have no note yet. */
+    private function unhandledOutputs(int $rowId): array
+    {
+        return array_values(array_filter(
+            $this->presentOutputs($rowId),
+            static fn (array $o): bool => (int) $o['counted'] !== 1 && (int) $o['noted'] !== 1
+        ));
+    }
+
+    /**
+     * Every payment without a note is looked at, not only the ones this check found: PHP can have stopped before a note.
+     */
+    private function recordNewOutputs(array $row, ?array $order): void
     {
         $store = $this->store();
-        $all = $store->listOutputs((int) $row['id']);
-        if (count($all) <= $outputsBefore) {
+        $present = $this->presentOutputs((int) $row['id']);
+        if ($present !== [] && self::payable($order) && ($row['state'] === 'closed' || ($row['state'] === 'review' && empty($row['outcome'])))) {
+            // The order can be paid again and has money: the normal checks take over.
+            $this->reopen($row);
+
             return;
         }
 
-        $present = $this->presentOutputs((int) $row['id']);
-        if ($row['state'] === 'closed' && $outputsBefore === 0 && self::payable($order)) {
-            // Money arrived and the order can be paid again: the normal checks take over.
-            $store->updateInvoiceRow((int) $row['id'], ['state' => 'open', 'watch_until' => null, 'next_check_at' => 0]);
-
+        if ($this->unhandledOutputs((int) $row['id']) === []) {
             return;
         }
 
@@ -1815,24 +2158,21 @@ class Engine
         $row = $store->findInvoiceRowById((int) $row['id']);
         if (($row['outcome'] ?? null) === 'short' && $row['state'] === 'review' && self::payable($order) && $row['quote_sats'] !== null) {
             $row = $this->rejudgeShort($row, $order);
-        }
-        foreach (array_slice($all, $outputsBefore) as $o) {
-            if ((int) $o['present'] !== 1) {
-                continue;
-            }
-            try {
-                $this->recordStray($row, $o, $order);
-            } catch (\Throwable $e) {
-                $this->log('warning', 'Could not write the BSV payment record: %s', $e->getMessage());
+            if ($row === null || $row['state'] !== 'review') {
+                return;
             }
         }
+        $this->recordStrays($row);
     }
 
     /**
      * New money reached a row that closed short: all its payments are judged again. When they now reach the amount,
-     * the row is recorded as paid late. The order is never paid by this.
+     * the row is recorded as paid late. When the payments made in time alone reach it (one was dropped for a while and is
+     * back), the row is opened again and the normal checks decide.
+     *
+     * @return ?array the row, or null when the order could not be updated: the next check does it again
      */
-    private function rejudgeShort(array $row, array $order): array
+    private function rejudgeShort(array $row, array $order): ?array
     {
         $ev = $this->evaluateRow($row, $order);
         $received = (int) $ev['eval']['received_sats'];
@@ -1840,12 +2180,15 @@ class Engine
         if ($minAccept === null || $received < (int) $minAccept) {
             return $row;
         }
-        $store = $this->store();
-        $store->updateInvoiceRow((int) $row['id'], ['outcome' => 'late']);
-        $row = $store->findInvoiceRowById((int) $row['id']);
-        $this->event($row, 'late', self::LATE_TEXT . "\n" . $this->recordNote($row, $ev));
+        if ((int) ($ev['eval']['on_time_sats'] ?? 0) >= (int) $minAccept) {
+            return $this->reopen($row);
+        }
+        if (!$this->event($row, 'late', self::LATE_TEXT . "\n" . $this->recordNote($row, $ev))) {
+            return null;
+        }
+        $this->store()->updateInvoiceRow((int) $row['id'], ['outcome' => 'late']);
 
-        return $row;
+        return $this->store()->findInvoiceRowById((int) $row['id']) ?? $row;
     }
 
     /**
@@ -1871,7 +2214,8 @@ class Engine
         }
         $waiting = false;
         foreach ($pending as $o) {
-            if ($o['height'] !== null && $tip - (int) $o['height'] + 1 >= self::SETTLED_CONFIRMATIONS) {
+            $block = self::blockOf($o);
+            if ($block !== null && $this->foundNow($o) && $tip - $block + 1 >= self::SETTLED_CONFIRMATIONS) {
                 $store->updateOutput((int) $o['id'], ['conf6_at' => $this->now()]);
             } else {
                 $waiting = true;
@@ -1881,18 +2225,57 @@ class Engine
         return $waiting;
     }
 
+    /** After an update from version 1.0.0: the orders that it left without a watch or a last check get them. */
+    private function adoptOldRows(): void
+    {
+        $store = $this->store();
+        foreach ($store->listOldRows(self::QUOTE_TTL + self::MONITOR) as $row) {
+            $lock = $this->orderLockName((int) $row['order_id']);
+            if (!$store->lock($lock, 0)) {
+                continue;
+            }
+            try {
+                if ($store->findInvoiceRowById((int) $row['id']) == $row) {
+                    // Closed, not open: without a payment the order stays as the merchant left it.
+                    $store->updateInvoiceRow((int) $row['id'], [
+                        'state' => $row['state'] === 'expired' ? 'closed' : $row['state'],
+                        'watch_until' => (int) $row['quote_at'] + self::QUOTE_TTL + self::MONITOR,
+                        'next_check_at' => 0,
+                    ]);
+                }
+            } catch (\Throwable $e) {
+                $this->checkFailed($row, $e);
+            } finally {
+                $store->unlock($lock);
+            }
+        }
+    }
+
     /**
-     * An address without any payment is monitored until 24 hours after the invoice expired. Then it is left alone.
+     * An address without any payment is monitored until 24 hours after the invoice expired. After a last check that
+     * was made later than that, it is left alone.
      */
     private function expireDormant(int $now): void
     {
         $store = $this->store();
-        $cutoff = $now - (self::QUOTE_TTL + self::MONITOR);
-        foreach ($store->listStaleOpenRows($cutoff) as $row) {
-            if ($this->presentOutputs((int) $row['id']) !== []) {
+        $monitored = self::QUOTE_TTL + self::MONITOR;
+        foreach ($store->listStaleOpenRows($now - $monitored, $monitored) as $row) {
+            $lock = $this->orderLockName((int) $row['order_id']);
+            if (!$store->lock($lock, 0)) {
+                // The payment page works on it: it is looked at on the next run.
                 continue;
             }
-            $store->updateInvoiceRow((int) $row['id'], ['state' => 'expired']);
+            try {
+                $fresh = $store->findInvoiceRowById((int) $row['id']);
+                if ($fresh !== null && (string) $fresh['state'] === 'open' && $fresh['quote_at'] === $row['quote_at']
+                    && $this->presentOutputs((int) $row['id']) === []) {
+                    $store->updateInvoiceRow((int) $row['id'], ['state' => 'expired']);
+                }
+            } catch (\Throwable $e) {
+                $this->checkFailed($row, $e);
+            } finally {
+                $store->unlock($lock);
+            }
         }
     }
 

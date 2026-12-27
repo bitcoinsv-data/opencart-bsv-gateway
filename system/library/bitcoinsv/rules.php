@@ -62,7 +62,7 @@ class Rules
         }
         $result = [
             'state' => 'not_ready', 'paid' => false, 'received_sats' => $received, 'confirmed_sats' => $confirmed,
-            'on_time_sats' => 0, 'due_sats' => null, 'deadline' => null, 'quote_honored' => false, 'quote_valid' => false,
+            'target_sats' => null, 'on_time_sats' => 0, 'due_sats' => null, 'deadline' => null, 'quote_honored' => false, 'quote_valid' => false,
             'classes' => [], 'counted' => [], 'over_sats' => 0, 'over_fiat' => 0.0, 'min_accept' => null,
         ];
         if ($quote === null) {
@@ -71,7 +71,7 @@ class Rules
 
         $q = $quote['sats'];
         $deadline = $quote['at'] + self::WINDOW;
-        $quoteValid = $quote['currency'] === $currency && abs($quote['fiat'] - $total) < 0.005;
+        $quoteValid = $quote['currency'] === $currency && abs($quote['fiat'] - round($total, 2)) < 0.005;
         // The payment is judged against the amount it was sent for, also when the invoice currency changed. The price
         // stays what it was when the amount was set, so a changed total in the same currency scales the amount by it.
         $target = $q;
@@ -128,6 +128,7 @@ class Rules
             'paid' => $paid,
             'received_sats' => $received,
             'confirmed_sats' => $confirmed,
+            'target_sats' => $target,
             'on_time_sats' => $onTime,
             'due_sats' => $paid ? 0 : max(0, $target - $onTime),
             'deadline' => $deadline,

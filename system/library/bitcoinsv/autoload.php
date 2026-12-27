@@ -7,7 +7,7 @@
  */
 
 if (!defined('BITCOINSV_EXTENSION_VERSION')) {
-    define('BITCOINSV_EXTENSION_VERSION', '1.0.0');
+    define('BITCOINSV_EXTENSION_VERSION', '1.0.1');
 }
 
 if (!class_exists('BsvData\Gateway\Engine', false)) {

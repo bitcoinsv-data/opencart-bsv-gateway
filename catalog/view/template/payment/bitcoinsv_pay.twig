@@ -39,7 +39,7 @@
           <div id="bsv-pay-txn" class="small text-muted mt-1"{% if not txid_short %} hidden style="display:none"{% else %} style="overflow-wrap:anywhere"{% endif %}>{{ labels.txn_label|e }}: <span id="bsv-pay-txid" class="font-monospace">{{ txid_short|e }}</span></div>
           <div id="bsv-pay-conn" class="small text-muted mt-1" hidden style="display:none"></div>
           <div class="mt-2">
-            <a id="bsv-pay-continue" class="btn btn-success btn-sm" href="{{ next|e }}"{% if not show_continue %} hidden style="display:none"{% endif %}>{{ labels.continue|e }}</a>
+            <a id="bsv-pay-continue" class="btn btn-success btn-sm" href="{{ view.next|e }}"{% if not view.next %} hidden style="display:none"{% endif %}>{{ labels.continue|e }}</a>
           </div>
           <div class="small mt-3"><a id="bsv-pay-contact" href="{{ contact|e }}">{{ labels.contact|e }}</a></div>
           <noscript><p class="small">{{ labels.noscript|e }}</p></noscript>
@@ -138,9 +138,11 @@
     if (v.uri) { wl.setAttribute('href', v.uri); }
     show(wl, !!v.uri);
     showQr(v);
-    show(el('bsv-pay-continue'), (v.state === 'paid' || v.state === 'closed') && !!data.next);
-    if (v.state === 'paid' && data.next && !paidTimer) {
-      paidTimer = setTimeout(function () { window.location.assign(data.next); }, 3000);
+    var next = el('bsv-pay-continue');
+    if (v.next) { next.setAttribute('href', v.next); }
+    show(next, !!v.next);
+    if (v.state === 'paid' && v.next && !paidTimer) {
+      paidTimer = setTimeout(function () { window.location.assign(v.next); }, 3000);
     }
     tick();
     if (v.can_requote && action !== 'requote') { poll('requote'); }
@@ -157,8 +159,11 @@
     var cd = el('bsv-pay-countdown');
     if (cd) { cd.textContent = counting && !view.refreshes ? String(L.time_left || '').split(':time').join(t) : ''; }
     if (counting && view.refreshes && left === 0 && zeroFor !== view.deadline) { zeroFor = view.deadline; poll(''); }
+    // The price ran out and the shop does not answer: they come back with its next answer.
+    if (counting && left === 0 && failures >= 3) { show(el('bsv-pay-details'), false); }
   }
-  function stop(label) { stopped = true; clearTimeout(timer); setNote(label); }
+  // Nobody checks the address or renews the price from here on: they are taken off the page.
+  function stop(label) { stopped = true; clearTimeout(timer); show(el('bsv-pay-details'), false); setNote(label); }
   function schedule(sec) {
     clearTimeout(timer);
     if (!sec || sec <= 0) { return; }
@@ -188,7 +193,12 @@
       })
       .catch(function () { failure(); });
   }
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && waitingForTab) { poll(''); } });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { return; }
+    // Somebody is at the page again: its day starts now.
+    startedAt = Date.now();
+    if (waitingForTab || stopped) { stopped = false; poll(''); }
+  });
   var copies = document.querySelectorAll('[data-bsv-copy]');
   for (var c = 0; c < copies.length; c++) {
     (function (btn) {

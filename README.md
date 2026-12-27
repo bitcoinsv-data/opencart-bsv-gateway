@@ -27,6 +27,15 @@ Tested on OpenCart 4.1.0.4 with PHP 8.5 and MariaDB 11.8.
 
 The extension adds the cron job "Bitcoin SV (BSV): checks pending payments" under Extensions > Cron Jobs. It checks the payments of orders whose payment page was closed. OpenCart runs its cron jobs only when your server's cron task calls the CRON URL shown on that page, so set it up there if you have not yet. While the customer has the payment page open, payments are checked from the page.
 
+## Update
+
+OpenCart installs a new version only after you remove the old one, and removing it deletes the settings. Payment records, open payments and payment page links are kept.
+
+1. Note your settings, and have the xpub of your wallet ready.
+2. Open Extensions > Extensions, choose Payments, and click Uninstall next to Bitcoin SV (BSV).
+3. Open Extensions > Installer. Click Uninstall next to Bitcoin SV (BSV), then Delete.
+4. Follow the steps under Install with the new `bitcoinsv.ocmod.zip`, and enter your settings again.
+
 ## Settings
 
 | Field | Meaning |
@@ -51,7 +60,7 @@ The Order Status tab sets the status of the order at each step of the payment.
 | Settled Status | Paid in full, with the confirmations you set. OpenCart emails the customer. | Processing |
 | Settled (paid over) | Paid more than the amount. OpenCart emails the customer. | Processing |
 | Invalid Status | A payment that settled the order left the chain, or a full payment had no confirmation 24 hours after the invoice expired | Failed |
-| Expired Status | The invoice expired and no payment arrived | Expired |
+| Expired Status | The invoice expired and no payment arrived. An order that the customer confirmed again with cash on delivery, bank transfer or cheque keeps its status. | Expired |
 | Expired (partial payment) Status | The invoice expired and the amount was short | Failed |
 | Expired (paid late) Status | The full amount arrived after the invoice expired. OpenCart emails the customer when the order moves to this status. | Expired |
 
@@ -66,12 +75,12 @@ Each step adds a line to the order history with the address, the amounts, the ra
 - Paid: the BSV amount is fixed when the payment page first shows the address, rounded up to the next satoshi, and is valid for 15 minutes. It stays the same after a partial payment. A payment that arrives in time, with the confirmations you set, moves the order to the Settled status.
 - Paid over: the order moves to Settled (paid over). The order history lists what was received above the amount. Refunds are made from your own wallet.
 - Paid partial: every payment to the address is added up. The page shows how much is still due, and the customer sends the rest to the same address at the same price. A total within your tolerance counts as full payment. If the invoice expires while the payment is still short, the order moves to Expired (partial payment) and the page tells the customer to contact you.
-- Paid late: when the invoice has expired and the payments made in time plus the payments made after it reach the amount, the order moves to Expired (paid late), never to Settled. You change the order status yourself, or refund from your wallet.
+- Paid late: when the invoice has expired and the payments made in time plus the payments made after it reach the amount, the order moves to Expired (paid late), never to Settled. The page tells the customer to contact you. You change the order status yourself, or refund from your wallet. A payment that is found by the first check after the invoice expired counts as made in time, because the extension cannot tell when it was sent.
 - New price: when the invoice has expired and no payment has been found on the address, the page sets a new price by itself when the countdown ends, after it checks the address. Once a payment is seen, the amount stays fixed.
-- Monitored for 24 hours: an order address is monitored until 24 hours after the invoice expired. The address of a paid order is also monitored until its payments have 6 confirmations, whichever comes later. Money sent after that stays in your wallet.
-- Failed to confirm: a full payment made in time that has no confirmation 24 hours after the invoice expired moves the order to the Invalid status, and OpenCart's error log gets a warning.
-- Money after the order was paid, or for an order that was canceled or moved to another status: the order history gets a line about it and the order status does not change. Nothing is added to the order.
-- Dropped: a payment that is missing from two complete answers of the data services 120 seconds apart stops counting before the order is settled. The order history gets a line and the page tells the customer.
+- Monitored for 24 hours: an order address is monitored until 24 hours after the invoice expired. The address of a paid order is also monitored until its payments have 6 confirmations, whichever comes later. If the cron did not run or no data service answered during that time, the address is checked once more before the monitoring ends. Money sent after that stays in your wallet.
+- Failed to confirm: a full payment made in time that has no confirmation 24 hours after the invoice expired moves the order to the Invalid status, and OpenCart's error log gets a warning. The page tells the customer to contact you.
+- Money after the order was paid, or for an order that was canceled or moved to another status: the order history gets a line about it and the order status does not change. Nothing is added to the order. If the order was deleted, the line goes to OpenCart's error log.
+- Dropped: a payment that is missing from two complete answers of the data services 120 seconds apart stops counting before the order is settled. From the first of these answers, its confirmations no longer count. The order history gets a line and the page tells the customer. Once the invoice has expired, the order moves to Expired and the customer can place the order again from the checkout.
 - Six confirmations: after an order is settled, the extension keeps reading the payment transactions on each check until every payment has 6 confirmations, and records when that happened.
 - Invalid: if a payment that settled an order is no longer on the chain, the extension asks every data service for the transaction by its id. The payment is marked invalid only when none has it and at least one other answered that it does not. This applies until the payment has 6 confirmations. The order moves to the Invalid status with the line "Payment invalid: transaction <txid> is no longer on the chain. Do not deliver until it is back on the chain.", and an error line is written to OpenCart's error log. If the transaction is found again, the order moves back to the Settled status and the log says so.
 - Returning from a wallet app does not settle an order. Only the chain check does.
@@ -98,7 +107,7 @@ The tables `bitcoinsv_invoice`, `bitcoinsv_output` and `bitcoinsv_order` (with y
 
 ## Development
 
-- `php tests/run.php` runs the offline tests. They need no network and no database.
+- `php tests/run.php` runs the offline tests. They need the PHP extension `pdo_sqlite`, no network and no database server.
 - `php bin/build-zip.php` builds the release ZIP `dist/bitcoinsv.ocmod.zip`. It refuses text files with Windows line endings. The repository sets LF line endings in `.gitattributes`.
 - The constant `BITCOINSV_API_BASE_URL`, defined in OpenCart's `config.php` and `admin/config.php`, sends all API calls to another base URL, for example a local test server. The host of the real URL becomes the first path part.
 

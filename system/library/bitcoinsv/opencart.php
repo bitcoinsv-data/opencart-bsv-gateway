@@ -295,19 +295,25 @@ class OpenCartPlatform implements Platform
         $comment = $description === '' ? $text : 'Payment status update: ' . $description . "\n" . $text;
 
         // These only move an order that still waits for the payment, or that this extension marked expired or invalid.
+        $quiet = in_array($event, ['seen', 'expired', 'requoted'], true);
         $from = match ($event) {
             'seen' => [$this->config('new'), $this->config('expired')],
             'expired' => [$this->config('new'), $this->config('paid')],
             'requoted' => [$this->config('expired')],
             'valid_again' => [$this->config('invalid')],
+            'settled', 'settled_over', 'short', 'late', 'unconfirmed' => [...$this->waitingStatuses(), $target],
             default => null,
         };
         if ($from !== null && !in_array($current, $from, true)) {
-            return $event === 'valid_again' ? $this->comment($orderId, $current, $text) : true;
+            // The merchant changed the order a moment ago: it is not settled over that.
+            return !str_starts_with($event, 'settled') && ($quiet || $this->comment($orderId, $current, $text));
+        }
+        if ($event === 'expired' && $this->confirmedElsewhere($info)) {
+            return true;
         }
         if ($target <= 0 || $target === $current) {
             // No status change: the record is still kept on the order.
-            return in_array($event, ['seen', 'expired', 'requoted'], true) ? true : $this->comment($orderId, $current, $comment);
+            return $quiet || $this->comment($orderId, $current, $comment);
         }
 
         $this->orderModel()->addHistory($orderId, $target, $comment, $notify);
@@ -315,13 +321,60 @@ class OpenCartPlatform implements Platform
         return true;
     }
 
-    /** A comment on the order history that the customer does not see. Each text is added once. */
+    /**
+     * Whether the customer went back to the checkout and confirmed this order with cash on delivery, a bank transfer or
+     * a cheque. OpenCart keeps the first method on the order; the other one adds its own line, which is empty or has
+     * the bank or cheque details of the shop. A comment of the merchant is not such a line.
+     */
+    private function confirmedElsewhere(array $info): bool
+    {
+        $last = $this->registry->get('db')->query("SELECT `comment` FROM `" . DB_PREFIX . "order_history` WHERE `order_id` = '" . (int) $info['order_id'] . "' ORDER BY `order_history_id` DESC LIMIT 2")->rows;
+        if (count($last) < 2) {
+            return false;
+        }
+        $comment = trim((string) $last[0]['comment']);
+        if ($comment === '') {
+            return true;
+        }
+        $config = $this->registry->get('config');
+        foreach (['payment_bank_transfer_bank_' . (int) ($info['language_id'] ?? 0), 'payment_cheque_payable'] as $key) {
+            $details = trim((string) $config->get($key));
+            if ($details !== '' && str_contains($comment, $details)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** The last line of the order history that contains these words, or null. */
+    public function lastRecordWith(int $orderId, string $words): ?string
+    {
+        $db = $this->registry->get('db');
+        $last = $db->query("SELECT `comment` FROM `" . DB_PREFIX . "order_history` WHERE `order_id` = '" . (int) $orderId . "' AND `comment` LIKE '%" . $db->escape($words) . "%' ORDER BY `order_history_id` DESC LIMIT 1");
+
+        return $last->num_rows > 0 ? (string) $last->row['comment'] : null;
+    }
+
+    /**
+     * A comment on the order history that the customer does not see. Each text is added once; a text about a transaction
+     * is added again when another line about that transaction came in between (dropped, back on the chain, dropped again).
+     */
     private function comment(int $orderId, int $statusId, string $text): bool
     {
         if ($statusId <= 0) {
             return false;
         }
         $db = $this->registry->get('db');
+        if (preg_match('/\b[0-9a-f]{64}\b/', $text, $m) === 1) {
+            // The same words can be there with the status change in front of them.
+            if (str_ends_with((string) $this->lastRecordWith($orderId, $m[0]), $text)) {
+                return true;
+            }
+            $this->orderModel()->addHistory($orderId, $statusId, $text, false);
+
+            return true;
+        }
         $found = $db->query("SELECT `order_history_id` FROM `" . DB_PREFIX . "order_history` WHERE `order_id` = '" . (int) $orderId . "' AND `comment` = '" . $db->escape($text) . "' LIMIT 1");
         if ($found->num_rows) {
             return true;
@@ -345,5 +398,10 @@ class NoOrders implements Platform
     public function event(int $orderId, string $event, string $text): bool
     {
         return false;
+    }
+
+    public function lastRecordWith(int $orderId, string $words): ?string
+    {
+        return null;
     }
 }

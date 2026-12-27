@@ -14,7 +14,7 @@ if (!defined('DB_PREFIX')) {
     define('DB_PREFIX', 'oc_');
 }
 if (!defined('DB_DATABASE')) {
-    define('DB_DATABASE', 'test');
+    define('DB_DATABASE', explode(':', (string) getenv('BSV_TEST_DB'))[2] ?? 'test');
 }
 
 require_once __DIR__ . '/../system/library/bitcoinsv/autoload.php';
@@ -131,7 +131,7 @@ class FakeCurrency
 {
     public function format(float $number, string $currency, float $value = 0, bool $format = true): float|string
     {
-        return round($number * ($value ?: 1.0), 2);
+        return round($number * ($value ?: 1.0), $currency === 'KWD' ? 3 : 2);
     }
 }
 
@@ -153,3 +153,5 @@ function shop(int $status, string $method = 'bitcoinsv.bitcoinsv'): array
 
     return [new \BsvData\Gateway\OpenCart\OpenCartPlatform($registry), $model, $config];
 }
+
+require_once __DIR__ . '/shop.php';

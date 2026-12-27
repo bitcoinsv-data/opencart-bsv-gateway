@@ -36,4 +36,7 @@ interface Platform
      * then tries again on the next check.
      */
     public function event(int $orderId, string $event, string $text): bool;
+
+    /** The last record of an order that contains these words (a transaction id, for example), or null. */
+    public function lastRecordWith(int $orderId, string $words): ?string;
 }
